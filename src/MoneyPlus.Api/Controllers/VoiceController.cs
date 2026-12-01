@@ -59,11 +59,12 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
     private static string? _cachedWorkingModel;
     private static readonly string[] FallbackModels =
     [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-flash-latest",
         "gemini-2.5-flash-lite",
-        "gemini-2.0-flash-lite"
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite"
     ];
 
     [HttpGet("status")]
@@ -331,17 +332,22 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
                 return (false, code, body, model);
         }
 
-        // Dynamic model discovery fallback if all static names returned 404
-        var discovered = await DiscoverFlashModelAsync(apiKey);
-        if (!string.IsNullOrWhiteSpace(discovered) && !candidates.Contains(discovered))
+        // Dynamic model discovery fallback: try ALL active Flash models returned by Google (newest first)
+        var discoveredList = await DiscoverAvailableFlashModelsAsync(apiKey);
+        foreach (var discovered in discoveredList)
         {
+            if (candidates.Contains(discovered)) continue;
+            lastModel = discovered;
             var (ok, code, body) = await PostGenerateContentAsync(apiKey, discovered, payloadJson);
             if (ok)
             {
                 _cachedWorkingModel = discovered;
                 return (true, code, body, discovered);
             }
-            return (false, code, body, discovered);
+            lastStatus = code;
+            lastBody = body;
+            if (code != 404 && code != 503 && code != 429 && code != 500)
+                return (false, code, body, discovered);
         }
 
         return (false, lastStatus, lastBody, lastModel);
@@ -360,18 +366,19 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
         return (httpRes.IsSuccessStatusCode, (int)httpRes.StatusCode, body);
     }
 
-    private static async Task<string?> DiscoverFlashModelAsync(string apiKey)
+    private static async Task<List<string>> DiscoverAvailableFlashModelsAsync(string apiKey)
     {
+        var results = new List<string>();
         try
         {
             var url = $"https://generativelanguage.googleapis.com/v1beta/models?key={Uri.EscapeDataString(apiKey)}";
             using var res = await SharedHttp.GetAsync(url);
-            if (!res.IsSuccessStatusCode) return null;
+            if (!res.IsSuccessStatusCode) return results;
             var json = await res.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(json);
-            if (!doc.RootElement.TryGetProperty("models", out var modelsEl)) return null;
+            if (!doc.RootElement.TryGetProperty("models", out var modelsEl)) return results;
 
-            string? anyGenerateModel = null;
+            var flashModels = new List<string>();
             foreach (var m in modelsEl.EnumerateArray())
             {
                 var name = m.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
@@ -390,16 +397,19 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
                 }
                 if (!supports) continue;
                 var shortName = name.StartsWith("models/", StringComparison.OrdinalIgnoreCase) ? name[7..] : name;
-                if (shortName.Contains("flash", StringComparison.OrdinalIgnoreCase) && !shortName.Contains("thinking", StringComparison.OrdinalIgnoreCase))
-                    return shortName;
-                anyGenerateModel ??= shortName;
+                var low = shortName.ToLowerInvariant();
+                if (!low.Contains("flash")) continue;
+                if (low.Contains("1.0") || low.Contains("1.5") || low.Contains("2.0") ||
+                    low.Contains("tts") || low.Contains("image") || low.Contains("thinking") || low.Contains("embedding"))
+                    continue;
+                flashModels.Add(shortName);
             }
-            return anyGenerateModel;
+            // Prefer newest versions first (e.g. 3.5 -> 3.0 -> 2.5)
+            flashModels.Sort((a, b) => string.Compare(b, a, StringComparison.OrdinalIgnoreCase));
+            results.AddRange(flashModels);
         }
-        catch
-        {
-            return null;
-        }
+        catch { }
+        return results;
     }
 
     private static string? ExtractGeminiErrorMessage(string rawBody)
@@ -411,7 +421,7 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
             {
                 var s = msg.GetString();
                 if (!string.IsNullOrWhiteSpace(s))
-                    return s.Length > 120 ? s[..120] : s;
+                    return s.Length > 220 ? s[..220] : s;
             }
         }
         catch { }
