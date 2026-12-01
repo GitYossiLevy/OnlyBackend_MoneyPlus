@@ -326,7 +326,8 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
             }
             lastStatus = code;
             lastBody = body;
-            if (code != 404)
+            // Fallback automatically on 404 (not found), 503 (high demand), 429 (quota/rate limit), or 500 (transient)
+            if (code != 404 && code != 503 && code != 429 && code != 500)
                 return (false, code, body, model);
         }
 
