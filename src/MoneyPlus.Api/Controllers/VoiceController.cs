@@ -56,6 +56,15 @@ public record VoiceInterpretResponse(
 public class VoiceController(AppDbContext db, IConfiguration config, ILogger<VoiceController> logger) : ControllerBase
 {
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(25) };
+    private static string? _cachedWorkingModel;
+    private static readonly string[] FallbackModels =
+    [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-flash-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash-lite"
+    ];
 
     [HttpGet("status")]
     public ActionResult<object> Status()
@@ -142,24 +151,19 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
 
         try
         {
-            var model = Environment.GetEnvironmentVariable("GEMINI_VOICE_MODEL")?.Trim();
-            if (string.IsNullOrWhiteSpace(model)) model = "gemini-2.5-flash";
+            var payloadJson = JsonSerializer.Serialize(geminiPayload);
+            var (ok, statusCode, rawBody, usedModel) = await CallGeminiWithFallbackAsync(apiKey, payloadJson);
 
-            var url = $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={Uri.EscapeDataString(apiKey)}";
-            using var httpReq = new HttpRequestMessage(HttpMethod.Post, url);
-            httpReq.Content = new StringContent(JsonSerializer.Serialize(geminiPayload), Encoding.UTF8, "application/json");
-            httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-
-            using var httpRes = await SharedHttp.SendAsync(httpReq);
-            var rawBody = await httpRes.Content.ReadAsStringAsync();
-
-            if (!httpRes.IsSuccessStatusCode)
+            if (!ok)
             {
-                logger.LogWarning("Gemini voice API returned {StatusCode}: {Body}", (int)httpRes.StatusCode, rawBody.Length > 300 ? rawBody[..300] : rawBody);
+                var shortDetail = ExtractGeminiErrorMessage(rawBody);
+                logger.LogWarning("Gemini voice API returned {StatusCode} (model={Model}): {Body}", statusCode, usedModel, rawBody.Length > 300 ? rawBody[..300] : rawBody);
                 return Ok(new VoiceInterpretResponse(
                     true, "", "update", null, currentKind,
                     null, null, null, null, null, null, null, null, null,
-                    null, $"שגיאה בתקשורת עם Gemini ({(int)httpRes.StatusCode})"
+                    null, string.IsNullOrWhiteSpace(shortDetail)
+                        ? $"שגיאה בתקשורת עם Gemini ({statusCode})"
+                        : $"שגיאה מ-Gemini ({statusCode}): {shortDetail}"
                 ));
             }
 
@@ -289,9 +293,129 @@ public class VoiceController(AppDbContext db, IConfiguration config, ILogger<Voi
         }
     }
 
-    private string? ResolveApiKey() =>
-        Environment.GetEnvironmentVariable("GEMINI_API_KEY")?.Trim()
-        ?? config["GEMINI_API_KEY"]?.Trim();
+    private string? ResolveApiKey()
+    {
+        var raw = Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? config["GEMINI_API_KEY"];
+        return raw?.Trim().Trim('"', '\'');
+    }
+
+    private async Task<(bool Ok, int StatusCode, string Body, string Model)> CallGeminiWithFallbackAsync(string apiKey, string payloadJson)
+    {
+        var candidates = new List<string>();
+        var envModel = Environment.GetEnvironmentVariable("GEMINI_VOICE_MODEL")?.Trim();
+        if (!string.IsNullOrWhiteSpace(envModel)) candidates.Add(envModel);
+        if (!string.IsNullOrWhiteSpace(_cachedWorkingModel) && !candidates.Contains(_cachedWorkingModel))
+            candidates.Add(_cachedWorkingModel);
+        foreach (var m in FallbackModels)
+        {
+            if (!candidates.Contains(m)) candidates.Add(m);
+        }
+
+        int lastStatus = 0;
+        string lastBody = "";
+        string lastModel = candidates[0];
+
+        foreach (var model in candidates)
+        {
+            lastModel = model;
+            var (ok, code, body) = await PostGenerateContentAsync(apiKey, model, payloadJson);
+            if (ok)
+            {
+                _cachedWorkingModel = model;
+                return (true, code, body, model);
+            }
+            lastStatus = code;
+            lastBody = body;
+            if (code != 404)
+                return (false, code, body, model);
+        }
+
+        // Dynamic model discovery fallback if all static names returned 404
+        var discovered = await DiscoverFlashModelAsync(apiKey);
+        if (!string.IsNullOrWhiteSpace(discovered) && !candidates.Contains(discovered))
+        {
+            var (ok, code, body) = await PostGenerateContentAsync(apiKey, discovered, payloadJson);
+            if (ok)
+            {
+                _cachedWorkingModel = discovered;
+                return (true, code, body, discovered);
+            }
+            return (false, code, body, discovered);
+        }
+
+        return (false, lastStatus, lastBody, lastModel);
+    }
+
+    private static async Task<(bool Ok, int StatusCode, string Body)> PostGenerateContentAsync(string apiKey, string model, string payloadJson)
+    {
+        var cleanModel = model.StartsWith("models/", StringComparison.OrdinalIgnoreCase) ? model[7..] : model;
+        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{cleanModel}:generateContent?key={Uri.EscapeDataString(apiKey)}";
+        using var httpReq = new HttpRequestMessage(HttpMethod.Post, url);
+        httpReq.Content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
+        httpReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+        using var httpRes = await SharedHttp.SendAsync(httpReq);
+        var body = await httpRes.Content.ReadAsStringAsync();
+        return (httpRes.IsSuccessStatusCode, (int)httpRes.StatusCode, body);
+    }
+
+    private static async Task<string?> DiscoverFlashModelAsync(string apiKey)
+    {
+        try
+        {
+            var url = $"https://generativelanguage.googleapis.com/v1beta/models?key={Uri.EscapeDataString(apiKey)}";
+            using var res = await SharedHttp.GetAsync(url);
+            if (!res.IsSuccessStatusCode) return null;
+            var json = await res.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("models", out var modelsEl)) return null;
+
+            string? anyGenerateModel = null;
+            foreach (var m in modelsEl.EnumerateArray())
+            {
+                var name = m.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                var supports = false;
+                if (m.TryGetProperty("supportedGenerationMethods", out var supEl))
+                {
+                    foreach (var s in supEl.EnumerateArray())
+                    {
+                        if (string.Equals(s.GetString(), "generateContent", StringComparison.OrdinalIgnoreCase))
+                        {
+                            supports = true;
+                            break;
+                        }
+                    }
+                }
+                if (!supports) continue;
+                var shortName = name.StartsWith("models/", StringComparison.OrdinalIgnoreCase) ? name[7..] : name;
+                if (shortName.Contains("flash", StringComparison.OrdinalIgnoreCase) && !shortName.Contains("thinking", StringComparison.OrdinalIgnoreCase))
+                    return shortName;
+                anyGenerateModel ??= shortName;
+            }
+            return anyGenerateModel;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? ExtractGeminiErrorMessage(string rawBody)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(rawBody);
+            if (doc.RootElement.TryGetProperty("error", out var err) && err.TryGetProperty("message", out var msg))
+            {
+                var s = msg.GetString();
+                if (!string.IsNullOrWhiteSpace(s))
+                    return s.Length > 120 ? s[..120] : s;
+            }
+        }
+        catch { }
+        return null;
+    }
 
     private static string BuildSystemPrompt(
         string todayIso,
