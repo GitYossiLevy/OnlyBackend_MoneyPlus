@@ -21,10 +21,29 @@ public class CapturedExpensesController(
         [FromQuery] string? deviceId = null,
         [FromQuery] bool onlyMine = false)
     {
+        // הוצאה ממתינה שלא נרשמה מעל 48 שעות מוסרת אוטומטית מהרשימה
+        var expiryCutoff = DateTime.UtcNow.AddHours(-48);
+        var expiredItems = await db.CapturedExpenses
+            .Where(c => c.ProjectId == projectId
+                && c.Status == CapturedExpenseStatus.Pending
+                && c.DetectedAt < expiryCutoff)
+            .ToListAsync();
+        if (expiredItems.Count > 0)
+        {
+            foreach (var exp in expiredItems)
+            {
+                exp.Status = CapturedExpenseStatus.Dismissed;
+                exp.HandledAt = DateTime.UtcNow;
+            }
+            await db.SaveChangesAsync();
+        }
+
         var query = db.CapturedExpenses
             .AsNoTracking()
             .Include(c => c.SuggestedCategory)
-            .Where(c => c.ProjectId == projectId && c.Status == CapturedExpenseStatus.Pending);
+            .Where(c => c.ProjectId == projectId
+                && c.Status == CapturedExpenseStatus.Pending
+                && c.DetectedAt >= expiryCutoff);
 
         if (onlyMine && !string.IsNullOrWhiteSpace(deviceId))
         {
@@ -117,6 +136,20 @@ public class CapturedExpensesController(
 
         db.CapturedExpenses.Add(entity);
         await db.SaveChangesAsync();
+
+        try
+        {
+            await hub.Clients.Group(BudgetHub.ProjectGroup(projectId)).SendAsync("CapturedExpenseUpdated", new
+            {
+                projectId,
+                capturedId = entity.Id,
+                action = "ingested",
+                amount = entity.Amount,
+                merchant = entity.MerchantName,
+                sourceApp = entity.SourceApp
+            });
+        }
+        catch { }
 
         var cat = suggestedCategoryId.HasValue
             ? await db.Categories.AsNoTracking().FirstOrDefaultAsync(c => c.Id == suggestedCategoryId.Value)
@@ -240,6 +273,26 @@ public class CapturedExpensesController(
         }
         catch { }
 
+        try
+        {
+            await hub.Clients.Group(BudgetHub.ProjectGroup(effectiveProjectId)).SendAsync("CapturedExpenseUpdated", new
+            {
+                projectId = effectiveProjectId,
+                capturedId = item.Id,
+                action = "approved"
+            });
+            if (effectiveProjectId != projectId)
+            {
+                await hub.Clients.Group(BudgetHub.ProjectGroup(projectId)).SendAsync("CapturedExpenseUpdated", new
+                {
+                    projectId,
+                    capturedId = item.Id,
+                    action = "approved"
+                });
+            }
+        }
+        catch { }
+
         return Ok(new TransactionDto(
             tx.Id, tx.Description, tx.CategoryId, category.Name,
             tx.Amount, tx.Date, tx.PaymentMethod, tx.PaymentMethodLabel,
@@ -258,6 +311,18 @@ public class CapturedExpensesController(
         item.Status = CapturedExpenseStatus.Dismissed;
         item.HandledAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
+
+        try
+        {
+            await hub.Clients.Group(BudgetHub.ProjectGroup(projectId)).SendAsync("CapturedExpenseUpdated", new
+            {
+                projectId,
+                capturedId = item.Id,
+                action = "dismissed"
+            });
+        }
+        catch { }
+
         return NoContent();
     }
 
