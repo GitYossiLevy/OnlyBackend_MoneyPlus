@@ -15,16 +15,32 @@ public class CapturedExpensesController(
     AppDbContext db,
     IHubContext<BudgetHub> hub) : ControllerBase
 {
+    private async Task<List<Guid>> GetAccessibleProjectIdsAsync(Guid fallbackProjectId)
+    {
+        var uid = User.GetUserId();
+        if (!uid.HasValue) return [fallbackProjectId];
+        var ids = await db.ProjectMembers.AsNoTracking()
+            .Where(m => m.AppUserId == uid.Value && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
+            .ToListAsync();
+        if (!ids.Contains(fallbackProjectId)) ids.Add(fallbackProjectId);
+        return ids;
+    }
+
     [HttpGet]
     public async Task<ActionResult<List<CapturedExpenseDto>>> GetPending(
         Guid projectId,
         [FromQuery] string? deviceId = null,
         [FromQuery] bool onlyMine = false)
     {
+        // החזרת הוצאות ממתינות מכל הפרויקטים הפעילים של המשתמש (כך שהוצאה שנקלטה ב"עסק" תיראה מיד גם כשפתוח "משק בית")
+        var accessiblePids = await GetAccessibleProjectIdsAsync(projectId);
+
         // הוצאה ממתינה שלא נרשמה מעל 48 שעות מוסרת אוטומטית מהרשימה
         var expiryCutoff = DateTime.UtcNow.AddHours(-48);
         var expiredItems = await db.CapturedExpenses
-            .Where(c => c.ProjectId == projectId
+            .Where(c => accessiblePids.Contains(c.ProjectId)
                 && c.Status == CapturedExpenseStatus.Pending
                 && c.DetectedAt < expiryCutoff)
             .ToListAsync();
@@ -41,7 +57,7 @@ public class CapturedExpensesController(
         var query = db.CapturedExpenses
             .AsNoTracking()
             .Include(c => c.SuggestedCategory)
-            .Where(c => c.ProjectId == projectId
+            .Where(c => accessiblePids.Contains(c.ProjectId)
                 && c.Status == CapturedExpenseStatus.Pending
                 && c.DetectedAt >= expiryCutoff);
 
@@ -62,7 +78,7 @@ public class CapturedExpensesController(
             if (cat is null && item.SuggestedCategoryId is null)
             {
                 var (sugId, conf, learned) = await CategorySuggestionService.SuggestCategoryWithSourceAsync(
-                    db, projectId, item.MerchantName, item.RawNotificationText);
+                    db, item.ProjectId, item.MerchantName, item.RawNotificationText);
                 if (sugId.HasValue)
                 {
                     cat = await db.Categories.AsNoTracking().FirstOrDefaultAsync(x => x.Id == sugId.Value);
@@ -73,7 +89,7 @@ public class CapturedExpensesController(
             }
 
             var txDate = DateOnly.FromDateTime(item.DetectedAt.ToLocalTime());
-            var (dupId, dupSummary) = await FindDuplicateTransactionAsync(projectId, item.Amount, txDate);
+            var (dupId, dupSummary) = await FindDuplicateTransactionAsync(item.ProjectId, item.Amount, txDate);
             result.Add(ToDto(item, cat, isLearned, dupId, dupSummary));
         }
 
@@ -167,8 +183,9 @@ public class CapturedExpensesController(
         Guid id,
         [FromBody] ApproveCapturedExpenseRequest req)
     {
+        var accessiblePids = await GetAccessibleProjectIdsAsync(projectId);
         var item = await db.CapturedExpenses
-            .FirstOrDefaultAsync(c => c.Id == id && c.ProjectId == projectId);
+            .FirstOrDefaultAsync(c => c.Id == id && accessiblePids.Contains(c.ProjectId));
         if (item is null)
             return NotFound("ההוצאה הממתינה לא נמצאה");
 
@@ -303,8 +320,9 @@ public class CapturedExpensesController(
     [HttpPost("{id:guid}/dismiss")]
     public async Task<IActionResult> Dismiss(Guid projectId, Guid id)
     {
+        var accessiblePids = await GetAccessibleProjectIdsAsync(projectId);
         var item = await db.CapturedExpenses
-            .FirstOrDefaultAsync(c => c.Id == id && c.ProjectId == projectId);
+            .FirstOrDefaultAsync(c => c.Id == id && accessiblePids.Contains(c.ProjectId));
         if (item is null)
             return NotFound();
 
@@ -314,12 +332,16 @@ public class CapturedExpensesController(
 
         try
         {
-            await hub.Clients.Group(BudgetHub.ProjectGroup(projectId)).SendAsync("CapturedExpenseUpdated", new
+            var notifyPids = new[] { projectId, item.ProjectId }.Distinct();
+            foreach (var targetPid in notifyPids)
             {
-                projectId,
-                capturedId = item.Id,
-                action = "dismissed"
-            });
+                await hub.Clients.Group(BudgetHub.ProjectGroup(targetPid)).SendAsync("CapturedExpenseUpdated", new
+                {
+                    projectId = targetPid,
+                    capturedId = item.Id,
+                    action = "dismissed"
+                });
+            }
         }
         catch { }
 
