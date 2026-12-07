@@ -115,20 +115,41 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         return Ok(new AccountDto(u.Id, u.Email, u.DisplayName));
     }
 
-    public record SystemUserDto(Guid Id, string Email, string DisplayName, DateTime CreatedAt);
+    public record SystemUserDto(Guid Id, string Email, string DisplayName, DateTime CreatedAt, List<Guid> ProjectIds);
     public record UpdateUserRequest(string? DisplayName, string? Email);
+    public record UpdateUserProjectsRequest(List<Guid> ProjectIds);
     public record AdminResetPasswordRequest(string NewPassword);
 
-    /// <summary>רשימת כל משתמשי המערכת הרשומים (מורשה למשתמשים מאומתים בלבד).</summary>
+    /// <summary>רשימת כל משתמשי המערכת הרשומים כולל הפרויקטים הפעילים המורשים לכל משתמש.</summary>
     [Authorize]
     [HttpGet("users")]
     public async Task<ActionResult<List<SystemUserDto>>> GetUsers()
     {
         var users = await db.AppUsers
+            .AsNoTracking()
             .OrderBy(u => u.CreatedAt)
-            .Select(u => new SystemUserDto(u.Id, u.Email, u.DisplayName, u.CreatedAt))
             .ToListAsync();
-        return Ok(users);
+
+        var memberships = await db.ProjectMembers
+            .AsNoTracking()
+            .Where(m => m.Project.IsActive)
+            .Select(m => new { m.AppUserId, m.ProjectId })
+            .ToListAsync();
+
+        var projectIdsByUser = memberships
+            .GroupBy(m => m.AppUserId)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.ProjectId).Distinct().ToList());
+
+        var result = users
+            .Select(u => new SystemUserDto(
+                u.Id,
+                u.Email,
+                u.DisplayName,
+                u.CreatedAt,
+                projectIdsByUser.TryGetValue(u.Id, out var pids) ? pids : []))
+            .ToList();
+
+        return Ok(result);
     }
 
     /// <summary>עריכת פרטי משתמש מערכת (שם תצוגה, אימייל).</summary>
@@ -157,8 +178,99 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         }
 
         await db.SaveChangesAsync();
+        var userProjectIds = await db.ProjectMembers
+            .AsNoTracking()
+            .Where(m => m.AppUserId == targetUser.Id && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
+            .ToListAsync();
+
         logger.LogInformation("Security Audit: User {TargetUserId} updated by {CallerId}", userId, callerId);
-        return Ok(new SystemUserDto(targetUser.Id, targetUser.Email, targetUser.DisplayName, targetUser.CreatedAt));
+        return Ok(new SystemUserDto(targetUser.Id, targetUser.Email, targetUser.DisplayName, targetUser.CreatedAt, userProjectIds));
+    }
+
+    /// <summary>עדכון רשימת הפרויקטים המורשים למשתמש מערכת (עם הגנות מפני פרויקט יתום ונעילה עצמית).</summary>
+    [Authorize]
+    [HttpPut("users/{userId:guid}/projects")]
+    public async Task<ActionResult<SystemUserDto>> UpdateUserProjects(Guid userId, UpdateUserProjectsRequest r)
+    {
+        var callerId = User.GetUserId();
+        if (callerId is null) return Unauthorized();
+
+        var targetUser = await db.AppUsers.FindAsync(userId);
+        if (targetUser is null) return NotFound(new { message = "משתמש לא נמצא" });
+
+        // המנהל המעדכן רשאי לנהל גישה רק לפרויקטים פעילים שהוא עצמו חבר בהם (מניעת הסלמת הרשאות)
+        var callerProjectIds = await db.ProjectMembers
+            .AsNoTracking()
+            .Where(m => m.AppUserId == callerId.Value && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
+            .ToListAsync();
+        var callerProjectSet = callerProjectIds.ToHashSet();
+
+        var requestedIds = (r.ProjectIds ?? [])
+            .Where(id => callerProjectSet.Contains(id))
+            .Distinct()
+            .ToHashSet();
+
+        // מניעת נעילה עצמית: המשתמש המחובר חייב להישאר חבר בלפחות פרויקט פעיל אחד
+        if (callerId.Value == userId && requestedIds.Count == 0 && callerProjectSet.Count > 0)
+        {
+            return BadRequest(new { message = "לא ניתן להסיר לעצמך את הגישה מכל הפרויקטים — חייב להישאר לפחות פרויקט אחד" });
+        }
+
+        // חברויות קיימות של המשתמש בתוך הפרויקטים שהמנהל מנהל
+        var currentManagedMemberships = await db.ProjectMembers
+            .Include(m => m.Project)
+            .Where(m => m.AppUserId == userId && callerProjectSet.Contains(m.ProjectId))
+            .ToListAsync();
+
+        var currentManagedSet = currentManagedMemberships.Select(m => m.ProjectId).ToHashSet();
+        var toRemove = currentManagedMemberships.Where(m => !requestedIds.Contains(m.ProjectId)).ToList();
+        var toAddIds = requestedIds.Where(id => !currentManagedSet.Contains(id)).ToList();
+
+        // הגנה מפני "פרויקט יתום": לא ניתן להסיר את החבר האחרון שנותר בפרויקט פעיל
+        foreach (var rem in toRemove)
+        {
+            var otherMembersCount = await db.ProjectMembers
+                .CountAsync(m => m.ProjectId == rem.ProjectId && m.AppUserId != userId);
+            if (otherMembersCount == 0)
+            {
+                var projName = rem.Project?.Name ?? "הפרויקט";
+                return BadRequest(new { message = $"לא ניתן להסיר את \"{targetUser.DisplayName}\" מהפרויקט \"{projName}\" מאחר שזהו המשתמש היחיד עם גישה אליו." });
+            }
+        }
+
+        if (toRemove.Count > 0)
+        {
+            db.ProjectMembers.RemoveRange(toRemove);
+        }
+
+        foreach (var addPid in toAddIds)
+        {
+            db.ProjectMembers.Add(new ProjectMember
+            {
+                ProjectId = addPid,
+                AppUserId = userId,
+                Role = MemberRole.Member
+            });
+        }
+
+        await db.SaveChangesAsync();
+
+        var updatedProjectIds = await db.ProjectMembers
+            .AsNoTracking()
+            .Where(m => m.AppUserId == userId && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
+            .ToListAsync();
+
+        logger.LogWarning(
+            "Security Audit: Project permissions for user {TargetUserId} ({Email}) updated by {CallerId} (+{Added} / -{Removed})",
+            userId, targetUser.Email, callerId, toAddIds.Count, toRemove.Count);
+
+        return Ok(new SystemUserDto(targetUser.Id, targetUser.Email, targetUser.DisplayName, targetUser.CreatedAt, updatedProjectIds));
     }
 
     /// <summary>איפוס סיסמה למשתמש מערכת (מוגן תחת אימות ורושם Audit Log מלא).</summary>
