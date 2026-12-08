@@ -239,6 +239,109 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         await db.SaveChangesAsync();
         return Ok(new ProjectDto(p.Id, p.Name, p.DefaultCurrency, p.CycleStartDay, p.GetPaymentMethods(), p.DailyReminderTime, string.IsNullOrWhiteSpace(p.ProjectType) ? "התנהלות חודשית" : p.ProjectType, p.GetInactivePaymentMethods()));
     }
+
+    public record AssignPaymentMethodProjectsRequest(string MethodName, List<Guid> ActiveProjectIds);
+
+    private static string StripMethodEmoji(string raw) =>
+        System.Text.RegularExpressions.Regex.Replace(raw.Trim(), @"^[\p{Cs}\p{So}\p{Sk}\p{Sm}\s]+", "").Trim();
+
+    private static bool IsSameMethodLabel(string a, string b)
+    {
+        var ac = a.Trim();
+        var bc = b.Trim();
+        if (ac.Equals(bc, StringComparison.OrdinalIgnoreCase)) return true;
+        var aNo = StripMethodEmoji(ac);
+        var bNo = StripMethodEmoji(bc);
+        return !string.IsNullOrEmpty(aNo) && aNo.Equals(bNo, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>שיוך כרטיס אשראי / אמצעי תשלום לפרויקטים נבחרים בפעולה אחת (כולל ארכוב בטוח בפרויקטים עם היסטוריה).</summary>
+    [HttpPut("payment-methods/assign")]
+    public async Task<ActionResult<List<ProjectDto>>> AssignPaymentMethodToProjects([FromBody] AssignPaymentMethodProjectsRequest req)
+    {
+        var uid = User.GetUserId();
+        if (uid is null) return Unauthorized();
+
+        var methodClean = req.MethodName?.Trim() ?? "";
+        if (string.IsNullOrWhiteSpace(methodClean))
+            return BadRequest("שם אמצעי תשלום חובה");
+
+        var memberProjectIds = await db.ProjectMembers
+            .AsNoTracking()
+            .Where(m => m.AppUserId == uid.Value && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
+            .ToListAsync();
+
+        var activeSet = (req.ActiveProjectIds ?? [])
+            .Where(id => memberProjectIds.Contains(id))
+            .Distinct()
+            .ToHashSet();
+
+        var projects = await db.Projects
+            .Where(p => memberProjectIds.Contains(p.Id) && p.IsActive)
+            .OrderBy(p => p.CreatedAt)
+            .ToListAsync();
+
+        var methodNoEmoji = StripMethodEmoji(methodClean);
+
+        foreach (var p in projects)
+        {
+            var methods = p.GetPaymentMethods();
+            var inactives = p.GetInactivePaymentMethods();
+            var shouldBeActive = activeSet.Contains(p.Id);
+
+            if (shouldBeActive)
+            {
+                var existingIdx = methods.FindIndex(m => IsSameMethodLabel(m, methodClean));
+                if (existingIdx < 0)
+                {
+                    methods.Add(methodClean);
+                }
+                else
+                {
+                    methods[existingIdx] = methodClean;
+                }
+                inactives.RemoveAll(m => IsSameMethodLabel(m, methodClean));
+            }
+            else
+            {
+                // בדיקה האם יש עסקאות היסטוריות בכרטיס זה בפרויקט — אם כן, מעבירים לארכיון ללא פגיעה בהיסטוריה
+                var txLabels = await db.Transactions
+                    .AsNoTracking()
+                    .Where(t => t.ProjectId == p.Id && t.PaymentMethodLabel != null)
+                    .Select(t => t.PaymentMethodLabel!)
+                    .Distinct()
+                    .ToListAsync();
+                var hasHistory = txLabels.Any(lbl =>
+                    lbl.Equals(methodClean, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(methodNoEmoji) && StripMethodEmoji(lbl).Equals(methodNoEmoji, StringComparison.OrdinalIgnoreCase)));
+
+                if (hasHistory)
+                {
+                    if (!methods.Any(m => IsSameMethodLabel(m, methodClean)))
+                    {
+                        methods.Add(methodClean);
+                    }
+                    if (!inactives.Any(m => IsSameMethodLabel(m, methodClean)))
+                    {
+                        inactives.Add(methodClean);
+                    }
+                }
+                else
+                {
+                    methods.RemoveAll(m => IsSameMethodLabel(m, methodClean));
+                    inactives.RemoveAll(m => IsSameMethodLabel(m, methodClean));
+                }
+            }
+
+            p.SetPaymentMethods(methods);
+            p.SetInactivePaymentMethods(inactives);
+        }
+
+        await db.SaveChangesAsync();
+        return Ok(projects.Select(ToProjectDto).ToList());
+    }
 }
 
 /// <summary>משתמשים דינאמיים – מנוהלים בהגדרות בלבד, ללא קיבוע.</summary>
@@ -248,10 +351,133 @@ public class ProjectUsersController(AppDbContext db) : ControllerBase
 {
     public record UpdateProjectUserRequest(string? Name, string? Role, string? Avatar);
 
+    private static string ExtractFirstName(string? fullName)
+    {
+        var trimmed = (fullName ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed)) return "";
+        var spaceIdx = trimmed.IndexOf(' ');
+        return spaceIdx > 0 ? trimmed[..spaceIdx] : trimmed;
+    }
+
+    private static bool NamesMatchMember(string projectUserName, string appUserDisplayName)
+    {
+        var pu = projectUserName.Trim();
+        var dn = appUserDisplayName.Trim();
+        if (string.IsNullOrEmpty(pu) || string.IsNullOrEmpty(dn)) return false;
+        if (pu.Equals(dn, StringComparison.OrdinalIgnoreCase)) return true;
+        var dnFirst = ExtractFirstName(dn);
+        if (!string.IsNullOrEmpty(dnFirst) && pu.Equals(dnFirst, StringComparison.OrdinalIgnoreCase)) return true;
+        var puFirst = ExtractFirstName(pu);
+        if (!string.IsNullOrEmpty(puFirst) && puFirst.Equals(dn, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
     [HttpGet]
-    public async Task<List<ProjectUserDto>> Get(Guid projectId) =>
-        await db.ProjectUsers.AsNoTracking().Where(u => u.ProjectId == projectId).OrderBy(u => u.CreatedAt)
-            .Select(u => new ProjectUserDto(u.Id, u.Name, u.Role, u.Avatar, u.IsActiveDefault)).ToListAsync();
+    public async Task<List<ProjectUserDto>> Get(Guid projectId)
+    {
+        var members = await db.ProjectMembers
+            .AsNoTracking()
+            .Include(m => m.AppUser)
+            .Where(m => m.ProjectId == projectId)
+            .ToListAsync();
+
+        var allSystemNames = await db.AppUsers
+            .AsNoTracking()
+            .Select(u => u.DisplayName)
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .ToListAsync();
+
+        var existingUsers = await db.ProjectUsers
+            .Where(u => u.ProjectId == projectId)
+            .OrderBy(u => u.CreatedAt)
+            .ToListAsync();
+
+        // 1. ניקוי בטוח של כפילות (למשל "יוסי" קיים + "יוסי לוי" שנוצר אוטומטית) — מוחק רק כפילות ריקה ללא עסקאות היסטוריות!
+        var dirty = false;
+        foreach (var m in members)
+        {
+            var dn = m.AppUser?.DisplayName?.Trim();
+            if (string.IsNullOrWhiteSpace(dn)) continue;
+            var matches = existingUsers.Where(pu => NamesMatchMember(pu.Name, dn)).ToList();
+            if (matches.Count > 1)
+            {
+                // נשאיר את הראשון (הותיק ביותר / זה שיש לו תנועות) וננקה כפילויות ללא תנועות
+                var txCounts = new Dictionary<Guid, int>();
+                foreach (var pu in matches)
+                {
+                    txCounts[pu.Id] = await db.Transactions.CountAsync(t => t.ExecutedByUserId == pu.Id);
+                }
+                var keeper = matches
+                    .OrderByDescending(pu => txCounts[pu.Id])
+                    .ThenBy(pu => pu.CreatedAt)
+                    .First();
+                foreach (var dup in matches.Where(pu => pu.Id != keeper.Id))
+                {
+                    if (txCounts[dup.Id] == 0)
+                    {
+                        db.ProjectUsers.Remove(dup);
+                        existingUsers.Remove(dup);
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        // 2. וידוא שלכל חבר בפרויקט המסומן כמבצע עסקאות יש רשומת ProjectUser אחת (כולל התאמה לשם פרטי)
+        foreach (var m in members.Where(x => x.IsTransactionExecutor && !string.IsNullOrWhiteSpace(x.AppUser?.DisplayName)))
+        {
+            var dn = m.AppUser.DisplayName.Trim();
+            if (!existingUsers.Any(pu => NamesMatchMember(pu.Name, dn)))
+            {
+                var created = new ProjectUser
+                {
+                    ProjectId = projectId,
+                    Name = ExtractFirstName(dn),
+                    Role = m.Role == MemberRole.Owner ? "מנהל/ת" : "שותף/ה",
+                    Avatar = "🧑",
+                    IsActiveDefault = existingUsers.Count == 0 && !dirty
+                };
+                db.ProjectUsers.Add(created);
+                existingUsers.Add(created);
+                dirty = true;
+            }
+        }
+        if (dirty)
+        {
+            await db.SaveChangesAsync();
+        }
+
+        // 3. סינון: שותפים מופיעים ברשימת מבצעי העסקה רק אם הם משויכים לפרויקט זה ומסומנים כמבצעי עסקאות.
+        var seenMemberIds = new HashSet<Guid>();
+        var filtered = new List<ProjectUser>();
+        foreach (var u in existingUsers)
+        {
+            var matchedMember = members.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m.AppUser?.DisplayName) && NamesMatchMember(u.Name, m.AppUser.DisplayName));
+            if (matchedMember is not null)
+            {
+                if (!matchedMember.IsTransactionExecutor) continue;
+                if (!seenMemberIds.Add(matchedMember.AppUserId)) continue;
+                filtered.Add(u);
+                continue;
+            }
+            // אם השם שייך למשתמש מערכת אחר שאינו משויך לפרויקט זה — אל תציג אותו כאן
+            if (allSystemNames.Any(sn => NamesMatchMember(u.Name, sn)))
+            {
+                continue;
+            }
+            filtered.Add(u);
+        }
+
+        // הגנת בטיחות: אם כל החברים סומנו כ"לא מבצע עסקאות", משאירים חלופה ראשונה כדי שטופס הוצאה לא ייתקע ריק
+        if (filtered.Count == 0 && existingUsers.Count > 0)
+        {
+            filtered = [existingUsers[0]];
+        }
+
+        return filtered
+            .Select(u => new ProjectUserDto(u.Id, u.Name, u.Role, u.Avatar, u.IsActiveDefault))
+            .ToList();
+    }
 
     [HttpPost]
     public async Task<ActionResult<ProjectUserDto>> Add(Guid projectId, CreateProjectUserRequest r)

@@ -389,6 +389,8 @@ public class ProjectMember
     public required Guid ProjectId { get; init; }
     public required Guid AppUserId { get; init; }
     public MemberRole Role { get; set; } = MemberRole.Member;
+    /// <summary>האם המשתמש מופיע ברשימת מבצעי העסקאות (שותפים) של פרויקט זה.</summary>
+    public bool IsTransactionExecutor { get; set; } = true;
 
     public Project Project { get; set; } = null!;
     public AppUser AppUser { get; set; } = null!;

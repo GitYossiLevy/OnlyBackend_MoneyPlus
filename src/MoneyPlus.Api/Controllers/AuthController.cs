@@ -115,10 +115,121 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         return Ok(new AccountDto(u.Id, u.Email, u.DisplayName));
     }
 
-    public record SystemUserDto(Guid Id, string Email, string DisplayName, DateTime CreatedAt, List<Guid> ProjectIds);
+    public record UserProjectPermissionDto(Guid ProjectId, bool IsTransactionExecutor);
+    public record SystemUserDto(Guid Id, string Email, string DisplayName, DateTime CreatedAt, List<Guid> ProjectIds, List<UserProjectPermissionDto> ProjectPermissions);
+    public record CreateSystemUserRequest(string DisplayName, string Email, string Password, List<Guid>? ProjectIds, List<UserProjectPermissionDto>? ProjectPermissions = null);
     public record UpdateUserRequest(string? DisplayName, string? Email);
-    public record UpdateUserProjectsRequest(List<Guid> ProjectIds);
+    public record UpdateUserProjectsRequest(List<Guid>? ProjectIds, List<UserProjectPermissionDto>? ProjectPermissions = null);
     public record AdminResetPasswordRequest(string NewPassword);
+
+    private static Dictionary<Guid, bool> BuildPermissionMap(
+        List<Guid>? projectIds,
+        List<UserProjectPermissionDto>? projectPermissions,
+        HashSet<Guid> allowedSet)
+    {
+        var map = new Dictionary<Guid, bool>();
+        if (projectPermissions is not null && projectPermissions.Count > 0)
+        {
+            foreach (var p in projectPermissions)
+            {
+                if (allowedSet.Contains(p.ProjectId))
+                {
+                    map[p.ProjectId] = p.IsTransactionExecutor;
+                }
+            }
+            return map;
+        }
+        foreach (var id in projectIds ?? [])
+        {
+            if (allowedSet.Contains(id))
+            {
+                map[id] = true;
+            }
+        }
+        return map;
+    }
+
+    /// <summary>יצירת משתמש כניסה חדש למערכת עם אימייל, סיסמה והרשאות לפרויקטים נבחרים.</summary>
+    [Authorize]
+    [HttpPost("users")]
+    public async Task<ActionResult<SystemUserDto>> CreateSystemUser(CreateSystemUserRequest r)
+    {
+        var callerId = User.GetUserId();
+        if (callerId is null) return Unauthorized();
+
+        if (string.IsNullOrWhiteSpace(r.DisplayName))
+            return BadRequest(new { message = "שם תצוגה חובה" });
+
+        var email = NormalizeEmail(r.Email);
+        if (email is null)
+            return BadRequest(new { message = "כתובת אימייל לא תקינה" });
+
+        var (isValidPass, passError) = ValidatePassword(r.Password);
+        if (!isValidPass)
+            return BadRequest(new { message = passError });
+
+        if (await db.AppUsers.AnyAsync(u => u.Email == email))
+            return Conflict(new { message = "כתובת האימייל כבר רשומה במערכת" });
+
+        // המנהל היוצר רשאי לשייך רק פרויקטים פעילים שהוא עצמו חבר בהם
+        var callerProjectIds = await db.ProjectMembers
+            .AsNoTracking()
+            .Where(m => m.AppUserId == callerId.Value && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
+            .ToListAsync();
+        var callerProjectSet = callerProjectIds.ToHashSet();
+
+        var permMap = BuildPermissionMap(r.ProjectIds, r.ProjectPermissions, callerProjectSet);
+        var assignedProjectIds = permMap.Keys.ToList();
+
+        var displayName = r.DisplayName.Trim();
+        var newUser = new AppUser
+        {
+            Email = email,
+            DisplayName = displayName,
+            PasswordHash = PasswordHasher.Hash(r.Password!)
+        };
+        db.AppUsers.Add(newUser);
+
+        foreach (var (pid, isExec) in permMap)
+        {
+            db.ProjectMembers.Add(new ProjectMember
+            {
+                ProjectId = pid,
+                AppUserId = newUser.Id,
+                Role = MemberRole.Member,
+                IsTransactionExecutor = isExec
+            });
+
+            if (isExec)
+            {
+                var firstName = displayName.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? displayName;
+                var hasProjectUser = await db.ProjectUsers
+                    .AnyAsync(pu => pu.ProjectId == pid && (pu.Name.ToLower() == displayName.ToLower() || pu.Name.ToLower() == firstName.ToLower()));
+                if (!hasProjectUser)
+                {
+                    db.ProjectUsers.Add(new ProjectUser
+                    {
+                        ProjectId = pid,
+                        Name = firstName,
+                        Role = "שותף/ה",
+                        Avatar = "🧑"
+                    });
+                }
+            }
+        }
+
+        await db.SaveChangesAsync();
+
+        var permsDto = permMap.Select(kv => new UserProjectPermissionDto(kv.Key, kv.Value)).ToList();
+
+        logger.LogWarning(
+            "Security Audit: New system user {NewUserId} ({Email}) created by {CallerId} with {ProjectCount} projects",
+            newUser.Id, newUser.Email, callerId, assignedProjectIds.Count);
+
+        return Ok(new SystemUserDto(newUser.Id, newUser.Email, newUser.DisplayName, newUser.CreatedAt, assignedProjectIds, permsDto));
+    }
 
     /// <summary>רשימת כל משתמשי המערכת הרשומים כולל הפרויקטים הפעילים המורשים לכל משתמש.</summary>
     [Authorize]
@@ -133,20 +244,24 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         var memberships = await db.ProjectMembers
             .AsNoTracking()
             .Where(m => m.Project.IsActive)
-            .Select(m => new { m.AppUserId, m.ProjectId })
+            .Select(m => new { m.AppUserId, m.ProjectId, m.IsTransactionExecutor })
             .ToListAsync();
 
-        var projectIdsByUser = memberships
+        var permsByUser = memberships
             .GroupBy(m => m.AppUserId)
-            .ToDictionary(g => g.Key, g => g.Select(x => x.ProjectId).Distinct().ToList());
+            .ToDictionary(
+                g => g.Key,
+                g => g.GroupBy(x => x.ProjectId)
+                      .Select(pg => new UserProjectPermissionDto(pg.Key, pg.First().IsTransactionExecutor))
+                      .ToList());
 
         var result = users
-            .Select(u => new SystemUserDto(
-                u.Id,
-                u.Email,
-                u.DisplayName,
-                u.CreatedAt,
-                projectIdsByUser.TryGetValue(u.Id, out var pids) ? pids : []))
+            .Select(u =>
+            {
+                var perms = permsByUser.TryGetValue(u.Id, out var list) ? list : [];
+                var pids = perms.Select(p => p.ProjectId).ToList();
+                return new SystemUserDto(u.Id, u.Email, u.DisplayName, u.CreatedAt, pids, perms);
+            })
             .ToList();
 
         return Ok(result);
@@ -161,6 +276,7 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         var targetUser = await db.AppUsers.FindAsync(userId);
         if (targetUser is null) return NotFound(new { message = "משתמש לא נמצא" });
 
+        var oldDisplayName = targetUser.DisplayName;
         if (!string.IsNullOrWhiteSpace(r.DisplayName))
         {
             targetUser.DisplayName = r.DisplayName.Trim();
@@ -177,19 +293,39 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
             targetUser.Email = email;
         }
 
+        // סנכרון שם מבצע ההוצאות בפרויקטים של המשתמש אם שונה שם התצוגה (ללא פגיעה בשיוך ההיסטורי)
+        if (!string.Equals(oldDisplayName, targetUser.DisplayName, StringComparison.Ordinal))
+        {
+            var memberPids = await db.ProjectMembers
+                .AsNoTracking()
+                .Where(m => m.AppUserId == targetUser.Id)
+                .Select(m => m.ProjectId)
+                .ToListAsync();
+            if (memberPids.Count > 0)
+            {
+                var matchingProjectUsers = await db.ProjectUsers
+                    .Where(pu => memberPids.Contains(pu.ProjectId) && pu.Name.ToLower() == oldDisplayName.ToLower())
+                    .ToListAsync();
+                foreach (var pu in matchingProjectUsers)
+                {
+                    pu.Name = targetUser.DisplayName;
+                }
+            }
+        }
+
         await db.SaveChangesAsync();
-        var userProjectIds = await db.ProjectMembers
+        var userPerms = await db.ProjectMembers
             .AsNoTracking()
             .Where(m => m.AppUserId == targetUser.Id && m.Project.IsActive)
-            .Select(m => m.ProjectId)
-            .Distinct()
+            .Select(m => new UserProjectPermissionDto(m.ProjectId, m.IsTransactionExecutor))
             .ToListAsync();
+        var userProjectIds = userPerms.Select(p => p.ProjectId).Distinct().ToList();
 
         logger.LogInformation("Security Audit: User {TargetUserId} updated by {CallerId}", userId, callerId);
-        return Ok(new SystemUserDto(targetUser.Id, targetUser.Email, targetUser.DisplayName, targetUser.CreatedAt, userProjectIds));
+        return Ok(new SystemUserDto(targetUser.Id, targetUser.Email, targetUser.DisplayName, targetUser.CreatedAt, userProjectIds, userPerms));
     }
 
-    /// <summary>עדכון רשימת הפרויקטים המורשים למשתמש מערכת (עם הגנות מפני פרויקט יתום ונעילה עצמית).</summary>
+    /// <summary>עדכון רשימת הפרויקטים המורשים למשתמש מערכת כולל האם הוא מבצע עסקאות בכל פרויקט.</summary>
     [Authorize]
     [HttpPut("users/{userId:guid}/projects")]
     public async Task<ActionResult<SystemUserDto>> UpdateUserProjects(Guid userId, UpdateUserProjectsRequest r)
@@ -209,10 +345,8 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
             .ToListAsync();
         var callerProjectSet = callerProjectIds.ToHashSet();
 
-        var requestedIds = (r.ProjectIds ?? [])
-            .Where(id => callerProjectSet.Contains(id))
-            .Distinct()
-            .ToHashSet();
+        var permMap = BuildPermissionMap(r.ProjectIds, r.ProjectPermissions, callerProjectSet);
+        var requestedIds = permMap.Keys.ToHashSet();
 
         // מניעת נעילה עצמית: המשתמש המחובר חייב להישאר חבר בלפחות פרויקט פעיל אחד
         if (callerId.Value == userId && requestedIds.Count == 0 && callerProjectSet.Count > 0)
@@ -247,30 +381,72 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
             db.ProjectMembers.RemoveRange(toRemove);
         }
 
+        // עדכון דגל "מבצע עסקאות" לחברויות קיימות שנשארות
+        var targetFirstName = targetUser.DisplayName.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? targetUser.DisplayName.Trim();
+        foreach (var existing in currentManagedMemberships.Where(m => requestedIds.Contains(m.ProjectId)))
+        {
+            var isExec = permMap[existing.ProjectId];
+            existing.IsTransactionExecutor = isExec;
+            if (isExec)
+            {
+                var hasProjectUser = await db.ProjectUsers
+                    .AnyAsync(pu => pu.ProjectId == existing.ProjectId && (pu.Name.ToLower() == targetUser.DisplayName.ToLower() || pu.Name.ToLower() == targetFirstName.ToLower()));
+                if (!hasProjectUser)
+                {
+                    db.ProjectUsers.Add(new ProjectUser
+                    {
+                        ProjectId = existing.ProjectId,
+                        Name = targetFirstName,
+                        Role = "שותף/ה",
+                        Avatar = "🧑"
+                    });
+                }
+            }
+        }
+
         foreach (var addPid in toAddIds)
         {
+            var isExec = permMap[addPid];
             db.ProjectMembers.Add(new ProjectMember
             {
                 ProjectId = addPid,
                 AppUserId = userId,
-                Role = MemberRole.Member
+                Role = MemberRole.Member,
+                IsTransactionExecutor = isExec
             });
+
+            // יצירה אוטומטית של מבצע עסקה בפרויקט החדש אם מסומן כמבצע עסקאות (ללא פגיעה בהיסטוריה קיימת)
+            if (isExec)
+            {
+                var hasProjectUser = await db.ProjectUsers
+                    .AnyAsync(pu => pu.ProjectId == addPid && (pu.Name.ToLower() == targetUser.DisplayName.ToLower() || pu.Name.ToLower() == targetFirstName.ToLower()));
+                if (!hasProjectUser)
+                {
+                    db.ProjectUsers.Add(new ProjectUser
+                    {
+                        ProjectId = addPid,
+                        Name = targetFirstName,
+                        Role = "שותף/ה",
+                        Avatar = "🧑"
+                    });
+                }
+            }
         }
 
         await db.SaveChangesAsync();
 
-        var updatedProjectIds = await db.ProjectMembers
+        var updatedPerms = await db.ProjectMembers
             .AsNoTracking()
             .Where(m => m.AppUserId == userId && m.Project.IsActive)
-            .Select(m => m.ProjectId)
-            .Distinct()
+            .Select(m => new UserProjectPermissionDto(m.ProjectId, m.IsTransactionExecutor))
             .ToListAsync();
+        var updatedProjectIds = updatedPerms.Select(p => p.ProjectId).Distinct().ToList();
 
         logger.LogWarning(
             "Security Audit: Project permissions for user {TargetUserId} ({Email}) updated by {CallerId} (+{Added} / -{Removed})",
             userId, targetUser.Email, callerId, toAddIds.Count, toRemove.Count);
 
-        return Ok(new SystemUserDto(targetUser.Id, targetUser.Email, targetUser.DisplayName, targetUser.CreatedAt, updatedProjectIds));
+        return Ok(new SystemUserDto(targetUser.Id, targetUser.Email, targetUser.DisplayName, targetUser.CreatedAt, updatedProjectIds, updatedPerms));
     }
 
     /// <summary>איפוס סיסמה למשתמש מערכת (מוגן תחת אימות ורושם Audit Log מלא).</summary>
