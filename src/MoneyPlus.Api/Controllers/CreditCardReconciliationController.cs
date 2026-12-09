@@ -220,16 +220,38 @@ public class CreditCardReconciliationController(
         int updated = 0;
         int handledOrphans = 0;
         int crossCardHandled = 0;
+        int confirmedReconciled = 0;
+        var nowUtc = DateTime.UtcNow;
+        var reconciledTxIdsInRequest = new HashSet<Guid>();
 
         await using var tx = await db.Database.BeginTransactionAsync();
         try
         {
-            // 1. Create missing transactions (with target date if shifted to next month or custom)
+            // 1. Create missing transactions (with target date clamped into the reconciled billing cycle when an installment/foreign charge has an older purchase date)
+            int cycleDay = project.CycleStartDay > 0 ? project.CycleStartDay : 1;
+            var cycleStart = new DateOnly(req.Year, req.Month, Math.Min(cycleDay, DateTime.DaysInMonth(req.Year, req.Month)));
+            var cycleEnd = cycleStart.AddMonths(1).AddDays(-1);
+
             if (req.MissingToCreate != null && req.MissingToCreate.Count > 0)
             {
                 foreach (var item in req.MissingToCreate)
                 {
                     DateOnly txDate = item.TargetDate ?? item.Date;
+                    if (!item.IsShiftedToNextMonth && txDate < cycleStart)
+                    {
+                        // Place installment/out-of-cycle charge inside the reconciled cycle (keep original day-of-month if valid inside cycle)
+                        var candidateInMonth = new DateOnly(req.Year, req.Month, Math.Min(txDate.Day, DateTime.DaysInMonth(req.Year, req.Month)));
+                        if (candidateInMonth >= cycleStart && candidateInMonth <= cycleEnd)
+                        {
+                            txDate = candidateInMonth;
+                        }
+                        else
+                        {
+                            var nextM = cycleStart.AddMonths(1);
+                            var candidateNextM = new DateOnly(nextM.Year, nextM.Month, Math.Min(txDate.Day, DateTime.DaysInMonth(nextM.Year, nextM.Month)));
+                            txDate = (candidateNextM >= cycleStart && candidateNextM <= cycleEnd) ? candidateNextM : cycleStart;
+                        }
+                    }
                     Guid? instGroupId = null;
                     if (item.InstallmentsTotal is > 1)
                     {
@@ -267,9 +289,14 @@ public class CreditCardReconciliationController(
                         PaymentMethodLabel = string.IsNullOrWhiteSpace(item.PaymentMethodLabel) ? req.CardLabel : item.PaymentMethodLabel.Trim(),
                         InstallmentGroupId = instGroupId,
                         InstallmentNumber = item.InstallmentNumber,
-                        InstallmentsTotal = item.InstallmentsTotal
+                        InstallmentsTotal = item.InstallmentsTotal,
+                        IsReconciled = true,
+                        ReconciledAtUtc = nowUtc,
+                        ReconciledCardLabel = string.IsNullOrWhiteSpace(item.PaymentMethodLabel) ? req.CardLabel : item.PaymentMethodLabel.Trim(),
+                        ReconciledFingerprint = item.StatementFingerprint
                     };
                     db.Transactions.Add(newTx);
+                    reconciledTxIdsInRequest.Add(newTx.Id);
                     created++;
                 }
             }
@@ -290,6 +317,12 @@ public class CreditCardReconciliationController(
                             existing.PaymentMethod = PaymentMethodKind.CreditCard;
                             existing.PaymentMethodLabel = delta.NewPaymentMethodLabel.Trim();
                         }
+                        existing.IsReconciled = true;
+                        existing.ReconciledAtUtc = nowUtc;
+                        existing.ReconciledCardLabel = existing.PaymentMethodLabel ?? req.CardLabel;
+                        if (!string.IsNullOrWhiteSpace(delta.StatementFingerprint))
+                            existing.ReconciledFingerprint = delta.StatementFingerprint;
+                        reconciledTxIdsInRequest.Add(existing.Id);
                         updated++;
                     }
                 }
@@ -309,8 +342,15 @@ public class CreditCardReconciliationController(
                             existing.CategoryId = cross.CategoryId.Value;
                         if (cross.NewAmount.HasValue && cross.NewAmount.Value > 0)
                             existing.Amount = Math.Abs(cross.NewAmount.Value);
-                        if (cross.NewDate.HasValue)
+                        // לעולם לא למשוך תנועה קיימת אחורה אל מחוץ למחזור החיוב הנוכחי
+                        if (cross.NewDate.HasValue && cross.NewDate.Value >= cycleStart && cross.NewDate.Value <= cycleEnd)
                             existing.Date = cross.NewDate.Value;
+                        existing.IsReconciled = true;
+                        existing.ReconciledAtUtc = nowUtc;
+                        existing.ReconciledCardLabel = existing.PaymentMethodLabel ?? req.CardLabel;
+                        if (!string.IsNullOrWhiteSpace(cross.StatementFingerprint))
+                            existing.ReconciledFingerprint = cross.StatementFingerprint;
+                        reconciledTxIdsInRequest.Add(existing.Id);
                         crossCardHandled++;
                         updated++;
                     }
@@ -336,6 +376,16 @@ public class CreditCardReconciliationController(
                             if (!string.IsNullOrWhiteSpace(orphan.NewPaymentMethodLabel))
                             {
                                 existing.PaymentMethodLabel = orphan.NewPaymentMethodLabel.Trim();
+                                if (orphan.CategoryId.HasValue && orphan.CategoryId.Value != Guid.Empty)
+                                    existing.CategoryId = orphan.CategoryId.Value;
+                                handledOrphans++;
+                            }
+                            break;
+
+                        case "updatecategory":
+                            if (orphan.CategoryId.HasValue && orphan.CategoryId.Value != Guid.Empty)
+                            {
+                                existing.CategoryId = orphan.CategoryId.Value;
                                 handledOrphans++;
                             }
                             break;
@@ -351,17 +401,62 @@ public class CreditCardReconciliationController(
                 }
             }
 
+            // 5. Mark explicitly confirmed/approved matches as permanently reconciled
+            if (req.ReconciledMatches != null && req.ReconciledMatches.Count > 0)
+            {
+                foreach (var item in req.ReconciledMatches)
+                {
+                    if (item.TransactionId == Guid.Empty) continue;
+                    var existing = await db.Transactions.FirstOrDefaultAsync(t => t.Id == item.TransactionId && t.ProjectId == projectId);
+                    if (existing == null) continue;
+
+                    var targetLabel = string.IsNullOrWhiteSpace(item.CardLabel)
+                        ? (existing.PaymentMethodLabel ?? req.CardLabel)
+                        : item.CardLabel.Trim();
+                    bool changed = !existing.IsReconciled
+                        || (!string.IsNullOrWhiteSpace(item.StatementFingerprint) && existing.ReconciledFingerprint != item.StatementFingerprint)
+                        || existing.ReconciledCardLabel != targetLabel;
+
+                    existing.IsReconciled = true;
+                    existing.ReconciledAtUtc ??= nowUtc;
+                    existing.ReconciledCardLabel = targetLabel;
+                    if (!string.IsNullOrWhiteSpace(item.StatementFingerprint))
+                        existing.ReconciledFingerprint = item.StatementFingerprint;
+                    reconciledTxIdsInRequest.Add(existing.Id);
+                    if (changed) confirmedReconciled++;
+                }
+            }
+
+            // 6. Reset IsReconciled on transactions that were unapproved/reassigned away from their old match
+            if (req.UnreconcileTransactionIds != null && req.UnreconcileTransactionIds.Count > 0)
+            {
+                foreach (var oldTxId in req.UnreconcileTransactionIds.Distinct())
+                {
+                    if (oldTxId == Guid.Empty || reconciledTxIdsInRequest.Contains(oldTxId)) continue;
+                    var oldTx = await db.Transactions.FirstOrDefaultAsync(t => t.Id == oldTxId && t.ProjectId == projectId);
+                    if (oldTx != null && oldTx.IsReconciled)
+                    {
+                        oldTx.IsReconciled = false;
+                        oldTx.ReconciledAtUtc = null;
+                        oldTx.ReconciledCardLabel = null;
+                        oldTx.ReconciledFingerprint = null;
+                        updated++;
+                    }
+                }
+            }
+
             await db.SaveChangesAsync();
             await tx.CommitAsync();
 
             logger.LogInformation(
-                "Credit Card Reconciliation applied successfully for project {ProjectId}: {Created} created, {Updated} updated, {CrossCard} cross-card corrected, {Orphans} orphans handled",
-                projectId, created, updated, crossCardHandled, handledOrphans);
+                "Credit Card Reconciliation applied successfully for project {ProjectId}: {Created} created, {Updated} updated, {CrossCard} cross-card corrected, {Confirmed} confirmed reconciled, {Orphans} orphans handled",
+                projectId, created, updated, crossCardHandled, confirmedReconciled, handledOrphans);
 
             var messageParts = new List<string>();
             if (created > 0) messageParts.Add($"נוצרו {created} הוצאות חסרות");
             if (crossCardHandled > 0) messageParts.Add($"תוקן שיוך כרטיס עבור {crossCardHandled} עסקאות");
-            if (updated - crossCardHandled > 0) messageParts.Add($"עודכנו {updated - crossCardHandled} סטיות סכום");
+            if (updated - crossCardHandled > 0) messageParts.Add($"עודכנו {updated - crossCardHandled} סטיות/עדכונים");
+            if (confirmedReconciled > 0) messageParts.Add($"אושרו ונשמרו {confirmedReconciled} התאמות");
             if (handledOrphans > 0) messageParts.Add($"טופלו {handledOrphans} הוצאות יתומות");
 
             var message = messageParts.Count > 0

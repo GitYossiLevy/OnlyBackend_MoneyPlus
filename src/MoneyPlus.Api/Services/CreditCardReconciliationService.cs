@@ -118,12 +118,91 @@ public class CreditCardReconciliationService(AppDbContext db) : ICreditCardRecon
         var defaultCat = categories.FirstOrDefault(c => !c.IsCapitalTransfer) ?? categories.FirstOrDefault();
 
         // 3. Perform smart multi-pass matching
+        // Also fetch any previously reconciled transactions matching this statement's fingerprints
+        // regardless of date (e.g. installments or foreign charges whose purchase date predates startCycle).
+        var statementFingerprints = statementItems
+            .Select(i => BuildStatementFingerprint(i, cardDigits))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var reconciledByFpTxs = statementFingerprints.Count > 0
+            ? await db.Transactions
+                .Include(t => t.Category)
+                .Include(t => t.ExecutedByUser)
+                .Where(t => t.ProjectId == projectId &&
+                            t.IsReconciled &&
+                            t.ReconciledFingerprint != null &&
+                            statementFingerprints.Contains(t.ReconciledFingerprint))
+                .ToListAsync()
+            : [];
+
+        var allPoolTxs = reconciledByFpTxs
+            .Concat(allWindowTxs)
+            .Concat(nextCycleTxs)
+            .DistinctBy(t => t.Id)
+            .ToList();
         var matchedTxIds = new HashSet<Guid>();
         var reconciledRows = new List<CreditCardReconciledRowDto>();
 
         foreach (var item in statementItems)
         {
             var cleanItemName = NormalizeName(item.CleanBusinessName);
+            var statementFp = BuildStatementFingerprint(item, cardDigits);
+
+            // Pass 0: Previously reconciled & persisted matches (strict 1-to-1 consumption via matchedTxIds)
+            var prevMatch = allPoolTxs.FirstOrDefault(t =>
+                    t.IsReconciled &&
+                    !matchedTxIds.Contains(t.Id) &&
+                    !matchedOtherTxIds.Contains(t.Id) &&
+                    !matchedNextCycleTxIds.Contains(t.Id) &&
+                    !string.IsNullOrWhiteSpace(t.ReconciledFingerprint) &&
+                    string.Equals(t.ReconciledFingerprint, statementFp, StringComparison.OrdinalIgnoreCase))
+                ?? cardTxs.FirstOrDefault(t =>
+                    t.IsReconciled &&
+                    !matchedTxIds.Contains(t.Id) &&
+                    Math.Abs(t.Amount - item.BillingAmount) <= 0.01m &&
+                    t.Date == item.Date);
+
+            if (prevMatch != null)
+            {
+                matchedTxIds.Add(prevMatch.Id);
+                matchedOtherTxIds.Add(prevMatch.Id);
+                matchedNextCycleTxIds.Add(prevMatch.Id);
+
+                var prevDto = new TransactionDto(
+                    prevMatch.Id,
+                    prevMatch.Description,
+                    prevMatch.CategoryId,
+                    prevMatch.Category?.Name ?? "",
+                    prevMatch.Amount,
+                    prevMatch.Date,
+                    prevMatch.PaymentMethod,
+                    prevMatch.PaymentMethodLabel,
+                    prevMatch.ExecutedByUserId,
+                    prevMatch.ExecutedByUser?.Name ?? "",
+                    prevMatch.InstallmentNumber,
+                    prevMatch.InstallmentsTotal,
+                    prevMatch.InstallmentGroupId,
+                    prevMatch.Category?.IsCapitalTransfer ?? false
+                );
+
+                reconciledRows.Add(new CreditCardReconciledRowDto(
+                    Id: Guid.NewGuid(),
+                    StatementItem: item,
+                    Status: CardReconciliationStatus.Match,
+                    MatchedTransaction: prevDto,
+                    Delta: Math.Abs(prevMatch.Amount - item.BillingAmount),
+                    SuggestedCategoryId: null,
+                    SuggestedCategoryName: null,
+                    SuggestedUserId: null,
+                    SuggestedUserName: null,
+                    DayDifference: Math.Abs(prevMatch.Date.DayNumber - item.Date.DayNumber),
+                    IsPreviouslyReconciled: true,
+                    StatementFingerprint: statementFp
+                ));
+                continue;
+            }
+
             Transaction? bestMatch = null;
             decimal bestDiff = decimal.MaxValue;
             CardReconciliationStatus status = CardReconciliationStatus.MissingInSystem;
@@ -448,6 +527,42 @@ public class CreditCardReconciliationService(AppDbContext db) : ICreditCardRecon
             }
         }
 
+        // 3.5 Attach StatementFingerprint to all rows + top 3 best candidate matches for review & missing rows
+        var exactMatchedTxIds = reconciledRows
+            .Where(r => r.Status == CardReconciliationStatus.Match && r.MatchedTransaction != null)
+            .Select(r => r.MatchedTransaction!.Id)
+            .ToHashSet();
+
+        for (int i = 0; i < reconciledRows.Count; i++)
+        {
+            var row = reconciledRows[i];
+            var fp = row.StatementFingerprint ?? BuildStatementFingerprint(row.StatementItem, cardDigits);
+            if (row.Status == CardReconciliationStatus.Match)
+            {
+                if (row.StatementFingerprint == null)
+                    reconciledRows[i] = row with { StatementFingerprint = fp };
+                continue;
+            }
+
+            var top3 = FindTopCandidateMatches(
+                row.StatementItem,
+                allPoolTxs,
+                exactMatchedTxIds,
+                row.MatchedTransaction,
+                cardClean,
+                cardDigits,
+                ownerNames,
+                toleranceDelta,
+                toleranceDays,
+                maxCount: 3);
+
+            reconciledRows[i] = row with
+            {
+                StatementFingerprint = fp,
+                CandidateMatches = top3.Count > 0 ? top3 : null
+            };
+        }
+
         // 4. Identify Orphan transactions (in system for this card, not matched to statement!)
         var orphanTxs = cardTxs
             .Where(t => !matchedTxIds.Contains(t.Id))
@@ -470,9 +585,14 @@ public class CreditCardReconciliationService(AppDbContext db) : ICreditCardRecon
             .OrderByDescending(t => t.Date)
             .ToList();
 
-        // 5. Compute summary aggregates
+        // 5. Compute summary aggregates (include matched transactions from Pass 0 / adjacent dates so systemTotal reconciles cleanly with statementTotal)
         decimal statementTotal = statementItems.Sum(i => i.BillingAmount);
-        decimal systemTotal = cardTxs.Sum(t => t.Amount);
+        var cardTxIdSet = cardTxs.Select(t => t.Id).ToHashSet();
+        decimal matchedOutsideCycleTotal = reconciledRows
+            .Where(r => r.MatchedTransaction != null && !cardTxIdSet.Contains(r.MatchedTransaction.Id))
+            .DistinctBy(r => r.MatchedTransaction!.Id)
+            .Sum(r => r.MatchedTransaction!.Amount);
+        decimal systemTotal = cardTxs.Sum(t => t.Amount) + matchedOutsideCycleTotal;
         decimal netGap = statementTotal - systemTotal;
 
         int matchedCount = reconciledRows.Count(r => r.Status == CardReconciliationStatus.Match);
@@ -686,6 +806,100 @@ public class CreditCardReconciliationService(AppDbContext db) : ICreditCardRecon
         if (string.IsNullOrWhiteSpace(s)) return null;
         var m = Regex.Match(s, @"\b(\d{4})\b");
         return m.Success ? m.Groups[1].Value : null;
+    }
+
+    private static string BuildStatementFingerprint(CreditCardStatementItemDto item, string? fallbackCardDigits)
+    {
+        var digits = !string.IsNullOrWhiteSpace(item.CardLast4Digits)
+            ? item.CardLast4Digits.Trim()
+            : (!string.IsNullOrWhiteSpace(fallbackCardDigits) ? fallbackCardDigits.Trim() : "card");
+        var normName = Regex.Replace(
+            NormalizeName(string.IsNullOrWhiteSpace(item.CleanBusinessName) ? item.RawBusinessName : item.CleanBusinessName).ToLowerInvariant(),
+            @"\s+",
+            "");
+        var amtStr = Math.Abs(item.BillingAmount).ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+        return $"{digits}|{item.Date:yyyy-MM-dd}|{amtStr}|{normName}";
+    }
+
+    private static List<TransactionDto> FindTopCandidateMatches(
+        CreditCardStatementItemDto item,
+        List<Transaction> pool,
+        HashSet<Guid> exactMatchedTxIds,
+        TransactionDto? primaryMatch,
+        string cardClean,
+        string? cardDigits,
+        List<string> ownerNames,
+        decimal toleranceDelta,
+        int toleranceDays,
+        int maxCount = 3)
+    {
+        var cleanItemName = NormalizeName(item.CleanBusinessName);
+        var maxAmtWindow = Math.Max(Math.Max(toleranceDelta, 35m), item.BillingAmount * 0.25m);
+        var maxDayWindow = Math.Max(toleranceDays + 14, 21);
+
+        var scored = new List<(Transaction Tx, double Score, decimal AmtDiff, int DayDiff)>();
+        foreach (var tx in pool)
+        {
+            bool isPrimary = primaryMatch != null && tx.Id == primaryMatch.Id;
+            if (!isPrimary && exactMatchedTxIds.Contains(tx.Id)) continue;
+
+            decimal amtDiff = Math.Abs(tx.Amount - item.BillingAmount);
+            int dayDiff = Math.Abs(tx.Date.DayNumber - item.Date.DayNumber);
+            bool nameSimilar = IsNameSimilar(NormalizeName(tx.Description), cleanItemName);
+
+            if (!isPrimary && !(amtDiff <= maxAmtWindow && dayDiff <= maxDayWindow) && !(nameSimilar && dayDiff <= 31))
+                continue;
+
+            double score = 0;
+
+            // 1. Price proximity (primary signal)
+            if (amtDiff <= 0.01m) score += 60;
+            else if (amtDiff <= toleranceDelta) score += 48 - (double)amtDiff;
+            else if (amtDiff <= 15m) score += 32 - (double)amtDiff * 0.5;
+            else score += Math.Max(4, 22 - (double)(amtDiff / Math.Max(item.BillingAmount, 1m)) * 40);
+
+            // 2. Date proximity (primary signal)
+            if (dayDiff == 0) score += 40;
+            else if (dayDiff <= toleranceDays) score += 32 - dayDiff * 2.0;
+            else score += Math.Max(0, 24 - dayDiff * 1.1);
+
+            // 3. Name similarity & card alignment bonuses
+            if (nameSimilar) score += 22;
+            if (IsMatchToCard(tx, cardClean, cardDigits, ownerNames)) score += 10;
+
+            scored.Add((tx, score, amtDiff, dayDiff));
+        }
+
+        var topDtos = scored
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.AmtDiff)
+            .ThenBy(x => x.DayDiff)
+            .Take(maxCount)
+            .Select(x => new TransactionDto(
+                x.Tx.Id,
+                x.Tx.Description,
+                x.Tx.CategoryId,
+                x.Tx.Category?.Name ?? "",
+                x.Tx.Amount,
+                x.Tx.Date,
+                x.Tx.PaymentMethod,
+                x.Tx.PaymentMethodLabel,
+                x.Tx.ExecutedByUserId,
+                x.Tx.ExecutedByUser?.Name ?? "",
+                x.Tx.InstallmentNumber,
+                x.Tx.InstallmentsTotal,
+                x.Tx.InstallmentGroupId,
+                x.Tx.Category?.IsCapitalTransfer ?? false
+            ))
+            .ToList();
+
+        if (primaryMatch != null && topDtos.All(d => d.Id != primaryMatch.Id))
+        {
+            topDtos.Insert(0, primaryMatch);
+            if (topDtos.Count > maxCount) topDtos = topDtos.Take(maxCount).ToList();
+        }
+
+        return topDtos;
     }
 }
 

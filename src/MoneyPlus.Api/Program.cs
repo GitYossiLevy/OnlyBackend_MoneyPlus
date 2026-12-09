@@ -265,6 +265,10 @@ using (var scope = app.Services.CreateScope())
                 ALTER TABLE ""Categories"" ADD COLUMN IF NOT EXISTS ""PlanningPolicy"" text NOT NULL DEFAULT 'auto';
                 ALTER TABLE ""IncomeCategories"" ADD COLUMN IF NOT EXISTS ""PlanningPolicy"" text NOT NULL DEFAULT 'auto';
                 ALTER TABLE ""ProjectMembers"" ADD COLUMN IF NOT EXISTS ""IsTransactionExecutor"" boolean NOT NULL DEFAULT TRUE;
+                ALTER TABLE ""Transactions"" ADD COLUMN IF NOT EXISTS ""IsReconciled"" boolean NOT NULL DEFAULT FALSE;
+                ALTER TABLE ""Transactions"" ADD COLUMN IF NOT EXISTS ""ReconciledAtUtc"" timestamp with time zone NULL;
+                ALTER TABLE ""Transactions"" ADD COLUMN IF NOT EXISTS ""ReconciledCardLabel"" text NULL;
+                ALTER TABLE ""Transactions"" ADD COLUMN IF NOT EXISTS ""ReconciledFingerprint"" text NULL;
                 CREATE TABLE IF NOT EXISTS ""MerchantCategoryRules"" (
                     ""Id"" uuid NOT NULL PRIMARY KEY,
                     ""ProjectId"" uuid NOT NULL REFERENCES ""Projects""(""Id"") ON DELETE CASCADE,
@@ -345,6 +349,10 @@ using (var scope = app.Services.CreateScope())
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Categories ADD COLUMN PlanningPolicy TEXT NOT NULL DEFAULT 'auto';"); } catch { }
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE IncomeCategories ADD COLUMN PlanningPolicy TEXT NOT NULL DEFAULT 'auto';"); } catch { }
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE ProjectMembers ADD COLUMN IsTransactionExecutor INTEGER NOT NULL DEFAULT 1;"); } catch { }
+        try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Transactions ADD COLUMN IsReconciled INTEGER NOT NULL DEFAULT 0;"); } catch { }
+        try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Transactions ADD COLUMN ReconciledAtUtc TEXT;"); } catch { }
+        try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Transactions ADD COLUMN ReconciledCardLabel TEXT;"); } catch { }
+        try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Transactions ADD COLUMN ReconciledFingerprint TEXT;"); } catch { }
     }
 
     if (!isPostgres)

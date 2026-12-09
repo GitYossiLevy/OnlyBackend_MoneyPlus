@@ -348,9 +348,32 @@ public class FinancialInsightsService(AppDbContext db) : IFinancialInsightsServi
             .OrderByDescending(p => p.TotalAmount)
             .ToList();
 
-        // 6. Payment Methods Breakdown
+        // 6. Payment Methods Breakdown (merge "חיוב קבוע · <CreditCard>" into the underlying credit card)
+        static string ResolveBreakdownMethodLabel(Transaction t)
+        {
+            var raw = (t.PaymentMethodLabel ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(raw)) return t.PaymentMethod.ToString();
+            const string prefixDot = "חיוב קבוע · ";
+            const string prefixDash = "חיוב קבוע - ";
+            string? afterPrefix = null;
+            if (raw.StartsWith(prefixDot, StringComparison.Ordinal))
+                afterPrefix = raw[prefixDot.Length..].Trim();
+            else if (raw.StartsWith(prefixDash, StringComparison.Ordinal))
+                afterPrefix = raw[prefixDash.Length..].Trim();
+
+            if (!string.IsNullOrWhiteSpace(afterPrefix) &&
+                !afterPrefix.Contains("הוראת קבע", StringComparison.Ordinal) &&
+                (afterPrefix.Contains("💳") || afterPrefix.Contains("כרטיס") || afterPrefix.Contains("אשראי") ||
+                 afterPrefix.Contains("ויזה") || afterPrefix.Contains("כאל") || afterPrefix.Contains("מקס") ||
+                 afterPrefix.Contains("ישראכרט") || System.Text.RegularExpressions.Regex.IsMatch(afterPrefix, @"\b\d{4}\b")))
+            {
+                return afterPrefix;
+            }
+            return raw;
+        }
+
         var paymentMethods = transactions
-            .GroupBy(t => string.IsNullOrWhiteSpace(t.PaymentMethodLabel) ? t.PaymentMethod.ToString() : t.PaymentMethodLabel)
+            .GroupBy(ResolveBreakdownMethodLabel)
             .Select(g =>
             {
                 var sum = g.Sum(t => t.Amount);

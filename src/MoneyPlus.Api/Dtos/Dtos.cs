@@ -210,7 +210,10 @@ public record CreditCardReconciledRowDto(
     string? SuggestedUserName,
     string? OtherCardName = null,
     Guid? OtherCardTxId = null,
-    int? DayDifference = null
+    int? DayDifference = null,
+    List<TransactionDto>? CandidateMatches = null,
+    bool IsPreviouslyReconciled = false,
+    string? StatementFingerprint = null
 );
 
 public record CreditCardReconciliationSummaryDto(
@@ -255,7 +258,8 @@ public record CreateMissingItemDto(
     int? InstallmentNumber,
     int? InstallmentsTotal,
     DateOnly? TargetDate = null,
-    bool IsShiftedToNextMonth = false
+    bool IsShiftedToNextMonth = false,
+    string? StatementFingerprint = null
 );
 
 public record ReassignCrossCardItemDto(
@@ -263,21 +267,30 @@ public record ReassignCrossCardItemDto(
     string NewPaymentMethodLabel,
     Guid? CategoryId = null,
     decimal? NewAmount = null,
-    DateOnly? NewDate = null
+    DateOnly? NewDate = null,
+    string? StatementFingerprint = null
 );
 
 public record UpdateDeltaItemDto(
     Guid TransactionId,
     decimal NewAmount,
     Guid? CategoryId = null,
-    string? NewPaymentMethodLabel = null
+    string? NewPaymentMethodLabel = null,
+    string? StatementFingerprint = null
+);
+
+public record ConfirmReconciledItemDto(
+    Guid TransactionId,
+    string? StatementFingerprint = null,
+    string? CardLabel = null
 );
 
 public record HandleOrphanItemDto(
     Guid TransactionId,
-    string Action, // "delete", "reassignPaymentMethod", "shiftMonth"
+    string Action, // "delete", "reassignPaymentMethod", "shiftMonth", "updateCategory"
     string? NewPaymentMethodLabel,
-    DateOnly? NewDate
+    DateOnly? NewDate,
+    Guid? CategoryId = null
 );
 
 public record SaveCreditCardSessionRequest(
@@ -341,7 +354,9 @@ public record ApplyCreditCardReconciliationRequest(
     List<CreateMissingItemDto> MissingToCreate,
     List<UpdateDeltaItemDto> DeltasToUpdate,
     List<HandleOrphanItemDto> OrphansToHandle,
-    List<ReassignCrossCardItemDto>? CrossCardToReassign = null
+    List<ReassignCrossCardItemDto>? CrossCardToReassign = null,
+    List<ConfirmReconciledItemDto>? ReconciledMatches = null,
+    List<Guid>? UnreconcileTransactionIds = null
 );
 
 public record ApplyCreditCardReconciliationResultDto(

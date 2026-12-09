@@ -363,6 +363,10 @@ public class Transaction
     public int? InstallmentNumber { get; set; }
     public int? InstallmentsTotal { get; set; }
     public Guid? SavingsGoalId { get; set; }
+    public bool IsReconciled { get; set; }
+    public DateTime? ReconciledAtUtc { get; set; }
+    public string? ReconciledCardLabel { get; set; }
+    public string? ReconciledFingerprint { get; set; }
 
     public Project Project { get; set; } = null!;
     public Category Category { get; set; } = null!;

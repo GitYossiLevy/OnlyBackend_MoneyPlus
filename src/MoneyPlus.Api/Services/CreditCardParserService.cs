@@ -42,9 +42,9 @@ public class CreditCardParserService : ICreditCardParserService
     private static readonly Regex AmountTokenRegex = new(@"(-?\s*[₪$€]?\s*(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?\s*[₪$€]?-?)", RegexOptions.Compiled);
     private static readonly Regex InstallmentsRegex = new(@"(\d{1,2})\s*(?:מתוך|מ|/)\s*(\d{1,2})", RegexOptions.Compiled);
     private static readonly Regex CardDigitsRegex = new(
-        @"(?:כרטיס|ויזה|מספר|מס['׳]|סיום|ספרות|לכרטיס|card|ending)\s*(?:[\u0590-\u05FF""'׳-]{1,14}[\s-]*){0,3}?(?:[:*xX-]*\s*)?(\d{4})(?!\d)",
+        @"(?:כרטיס|ויזה|מספר|מס['׳]|סיום|ספרות|לכרטיס|card|ending)\s*(?:[\u0590-\u05FF""'׳-]{1,14}[\s-]*){0,3}?(?:[:*xX-]*\s*)?(?<![\d.,])(\d{4})(?![\d.,])",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex MaskedCardDigitsRegex = new(@"(?:\*{4}|[xX]{4}|ב-)[\s-]*(\d{4})(?!\d)", RegexOptions.Compiled);
+    private static readonly Regex MaskedCardDigitsRegex = new(@"(?:\*{4}|[xX]{4}|ב-)[\s-]*(?<![\d.,])(\d{4})(?![\d.,])", RegexOptions.Compiled);
     private static readonly Regex BillingDateCueRegex = new(
         @"(?:תאריך\s*חיוב|מועד\s*חיוב|לחיוב\s*בתאריך|יום\s*חיוב|חיוב\s*ב-?|חיוב\s*לתאריך|פ[יי]?רוט\s*פעולותיך\s*לתאריך)\s*[:\s]*(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})",
         RegexOptions.Compiled);
@@ -109,10 +109,13 @@ public class CreditCardParserService : ICreditCardParserService
 
     private static readonly Regex BidiControlsRegex = new(@"[\u200E\u200F\u202A-\u202E\u2066-\u2069]", RegexOptions.Compiled);
     private static readonly Regex CardDashDigitsRegex = new(
-        @"(?:כרטיס|ויזה|מאסטרקארד|מסטרקארד|ישראכרט|אמריקן|דיינרס|קורפורייט|visa|mastercard|isracard|amex)[^\d\r\n]{0,40}?[-–—:\s]\s*(\d{4})(?!\d)",
+        @"(?:כרטיס|ויזה|מאסטרקארד|מסטרקארד|ישראכרט|אמריקן|דיינרס|קורפוריי?ט|זהב|פלטינום|פלטינה|ביזנס|קלאסיק|לייף|שופרסל|חבר|פליי|דיירקט|מקס|כאל|visa|mastercard|isracard|amex|corporate|gold|platinum|business)[^\d\r\n]{0,40}?[-–—:\s]\s*(?<![\d.,])(\d{4})(?![\d.,])",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex HeaderDashDigitsFallbackRegex = new(
+        @"[-–—]\s*(?!20[1-3]\d)(?<![\d.,])(\d{4})(?![\d.,])",
+        RegexOptions.Compiled);
 
-    private static string? TryExtractCardDigits(string text)
+    private static string? TryExtractCardDigits(string text, bool allowDashFallback = false)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
         var clean = BidiControlsRegex.Replace(text, "");
@@ -121,7 +124,13 @@ public class CreditCardParserService : ICreditCardParserService
         var m2 = MaskedCardDigitsRegex.Match(clean);
         if (m2.Success) return m2.Groups[1].Value;
         var m3 = CardDashDigitsRegex.Match(clean);
-        return m3.Success ? m3.Groups[1].Value : null;
+        if (m3.Success) return m3.Groups[1].Value;
+        if (allowDashFallback)
+        {
+            var m4 = HeaderDashDigitsFallbackRegex.Match(clean);
+            if (m4.Success) return m4.Groups[1].Value;
+        }
+        return null;
     }
 
     private static (DateOnly? BillingDate, int? Year, int? Month) ExtractBillingPeriod(
@@ -208,7 +217,7 @@ public class CreditCardParserService : ICreditCardParserService
         var formatLabel = issuer != null ? $"{issuer} ({baseFormat})" : baseFormat;
 
         if (string.IsNullOrEmpty(primaryDigits))
-            primaryDigits = TryExtractCardDigits(fileName);
+            primaryDigits = TryExtractCardDigits(fileName, allowDashFallback: true);
 
         var distinctItemDigits = items
             .Select(i => i.CardLast4Digits)
@@ -520,7 +529,7 @@ public class CreditCardParserService : ICreditCardParserService
             var joined = string.Join(" ", cells.Where(c => !string.IsNullOrWhiteSpace(c)));
             headerLines.Add(joined);
 
-            var digits = TryExtractCardDigits(joined);
+            var digits = TryExtractCardDigits(joined, allowDashFallback: true);
             if (!string.IsNullOrEmpty(digits) && string.IsNullOrEmpty(primaryDigits))
                 primaryDigits = currentDigits = digits;
 
@@ -551,12 +560,15 @@ public class CreditCardParserService : ICreditCardParserService
             var joined = string.Join(" ", cells.Where(c => !string.IsNullOrWhiteSpace(c)));
             if (joined.Length == 0) continue;
 
-            // Detect mid-file section card divider (consolidated multi-card Excel exports)
-            var sectionDigits = TryExtractCardDigits(joined);
-            if (!string.IsNullOrEmpty(sectionDigits) && (joined.Contains("כרטיס") || joined.Contains("סה\"כ") == false))
+            // Detect mid-file section card divider (consolidated multi-card Excel exports), never on summary/total rows
+            if (!IsSummaryRow(joined) && !joined.Contains("סה\"כ") && !joined.Contains("סה״כ") && !joined.Contains("לחיוב החודש"))
             {
-                currentDigits = sectionDigits;
-                primaryDigits ??= sectionDigits;
+                var sectionDigits = TryExtractCardDigits(joined);
+                if (!string.IsNullOrEmpty(sectionDigits))
+                {
+                    currentDigits = sectionDigits;
+                    primaryDigits ??= sectionDigits;
+                }
             }
 
             // Re-detect secondary table headers in the same sheet (e.g., Foreign Currency / Abroad section)
@@ -590,12 +602,12 @@ public class CreditCardParserService : ICreditCardParserService
                 chargeDateHint ??= cDt;
             }
 
-            // עסקאות בחיוב מחוץ למועד (למשל עסקת חו"ל שנקלטה באוגוסט אך חויבה בבנק באוקטובר)
+            // שמירה על תאריך העסקה המקורי (dt) ללא דריסה בתאריך החיוב בבנק;
+            // אם יש פער גדול בין תאריך הרכישה לתאריך החיוב, שומרים הערה בלבד.
             string? outOfCycleNote = null;
             if (rowChargeDate.HasValue && Math.Abs(rowChargeDate.Value.DayNumber - dt.DayNumber) > 20)
             {
-                outOfCycleNote = $"תאריך רכישה: {dt:dd/MM/yyyy} | חיוב בבנק: {rowChargeDate.Value:dd/MM/yyyy}";
-                dt = rowChargeDate.Value;
+                outOfCycleNote = $"תאריך עסקה: {dt:dd/MM/yyyy} | תאריך חיוב: {rowChargeDate.Value:dd/MM/yyyy}";
             }
 
             var billAmt = ParseDecimal(billAmtVal);
@@ -1005,22 +1017,33 @@ public class CreditCardParserService : ICreditCardParserService
 
         if (rowDates.Count == 0) return null;
 
-        // Determine transaction date vs billing/charge date using column anchors when available
+        // Determine transaction date vs billing/charge date:
+        // When both transaction date and charge/billing date appear on the same PDF row,
+        // the transaction date is chronologically <= charge date.
         DateOnly txDate = rowDates[0].Date;
         if (rowDates.Count >= 2)
         {
+            var orderedByChrono = rowDates.OrderBy(d => d.Date).ToList();
             if (colMap?.TxDateX != null)
             {
                 var bestTx = rowDates.OrderBy(d => Math.Abs(d.CenterX - colMap.TxDateX.Value)).First();
-                txDate = bestTx.Date;
                 var otherDate = rowDates.FirstOrDefault(d => !ReferenceEquals(d.Word, bestTx.Word));
-                if (!chargeDateHint.HasValue && otherDate.Word != null)
-                    chargeDateHint = otherDate.Date;
+                // Guard against multi-line PDF headers where TxDateX accidentally anchored on ChargeDate column
+                if (otherDate.Word != null && bestTx.Date > otherDate.Date)
+                {
+                    txDate = otherDate.Date;
+                    if (!chargeDateHint.HasValue)
+                        chargeDateHint = bestTx.Date;
+                }
+                else
+                {
+                    txDate = bestTx.Date;
+                    if (!chargeDateHint.HasValue && otherDate.Word != null)
+                        chargeDateHint = otherDate.Date;
+                }
             }
             else
             {
-                // Transaction date is chronologically <= charge date when both appear
-                var orderedByChrono = rowDates.OrderBy(d => d.Date).ToList();
                 txDate = orderedByChrono[0].Date;
                 if (!chargeDateHint.HasValue)
                     chargeDateHint = orderedByChrono[^1].Date;
