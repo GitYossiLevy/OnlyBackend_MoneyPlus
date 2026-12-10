@@ -373,12 +373,24 @@ public class FinancialInsightsService(AppDbContext db) : IFinancialInsightsServi
         }
 
         var paymentMethods = transactions
-            .GroupBy(ResolveBreakdownMethodLabel)
+            .GroupBy(t =>
+            {
+                var resolved = ResolveBreakdownMethodLabel(t);
+                var m = System.Text.RegularExpressions.Regex.Match(resolved, @"\b(\d{4})\b");
+                return m.Success ? $"card:{m.Groups[1].Value}" : resolved;
+            })
             .Select(g =>
             {
                 var sum = g.Sum(t => t.Amount);
                 var pct = totalOutflows > 0 ? (double)Math.Round(sum / totalOutflows * 100, 1) : 0;
-                return new PaymentMethodBreakdownDto(g.First().PaymentMethod.ToString(), g.Key, sum, g.Count(), pct);
+                var displayLabel = g
+                    .Select(ResolveBreakdownMethodLabel)
+                    .GroupBy(x => x)
+                    .OrderByDescending(x => x.Count())
+                    .ThenByDescending(x => x.Key.Length)
+                    .Select(x => x.Key)
+                    .First();
+                return new PaymentMethodBreakdownDto(g.First().PaymentMethod.ToString(), displayLabel, sum, g.Count(), pct);
             })
             .OrderByDescending(p => p.TotalAmount)
             .ToList();
