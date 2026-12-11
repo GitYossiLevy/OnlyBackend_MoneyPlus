@@ -903,6 +903,111 @@ public class TransactionsController(AppDbContext db, IHubContext<BudgetHub> hub)
         await db.SaveChangesAsync();
         return NoContent();
     }
+
+    /// <summary>
+    /// העברת חיובים קבועים ותשלומים חסרים לחודש היעד עם הגנת כפילויות מלאה (Idempotent).
+    /// </summary>
+    [HttpPost("carryover-recurring")]
+    public async Task<ActionResult<CarryoverRecurringResultDto>> CarryoverRecurring(
+        Guid projectId,
+        [FromBody] CarryoverRecurringRequest req)
+    {
+        if (req.Items == null || req.Items.Count == 0)
+            return Ok(new CarryoverRecurringResultDto(0, 0, "אין חיובים קבועים להעברה."));
+
+        var cycleDay = await PeriodMath.GetCycleStartDayAsync(db, projectId);
+        var (from, to) = PeriodMath.Range(req.TargetYear, req.TargetMonth, cycleDay);
+
+        var existingInCycle = await db.Transactions
+            .AsNoTracking()
+            .Where(t => t.ProjectId == projectId && t.Date >= from && t.Date <= to)
+            .ToListAsync();
+
+        var validCatIds = (await db.Categories.AsNoTracking().Where(c => c.ProjectId == projectId).Select(c => c.Id).ToListAsync()).ToHashSet();
+        var validUserIds = (await db.ProjectUsers.AsNoTracking().Where(u => u.ProjectId == projectId).Select(u => u.Id).ToListAsync()).ToHashSet();
+        var fallbackUserId = validUserIds.FirstOrDefault();
+
+        static string NormDesc(string? s) =>
+            System.Text.RegularExpressions.Regex.Replace((s ?? "").Trim().ToLowerInvariant(), @"\s+", " ");
+
+        // Track 1-to-1 consumption of existing transactions so distinct policies with same name (e.g. ₪1036.72 & ₪524.28) are both preserved
+        var consumedExistingIds = new HashSet<Guid>();
+        int created = 0;
+        int skipped = 0;
+
+        await using var dbTx = await db.Database.BeginTransactionAsync();
+        try
+        {
+            foreach (var item in req.Items)
+            {
+                if (item.Amount <= 0 || !validCatIds.Contains(item.CategoryId)) continue;
+                var execUserId = validUserIds.Contains(item.ExecutedByUserId) ? item.ExecutedByUserId : fallbackUserId;
+                if (execUserId == Guid.Empty) continue;
+
+                var normDesc = NormDesc(item.Description);
+                Transaction? dup = null;
+
+                if (item.InstallmentGroupId.HasValue)
+                {
+                    dup = existingInCycle.FirstOrDefault(e =>
+                        !consumedExistingIds.Contains(e.Id) &&
+                        e.InstallmentGroupId == item.InstallmentGroupId);
+                }
+
+                dup ??= existingInCycle.FirstOrDefault(e =>
+                    !consumedExistingIds.Contains(e.Id) &&
+                    e.CategoryId == item.CategoryId &&
+                    NormDesc(e.Description) == normDesc &&
+                    Math.Abs(e.Amount - Math.Abs(item.Amount)) <= 1.00m);
+
+                if (dup != null)
+                {
+                    consumedExistingIds.Add(dup.Id);
+                    skipped++;
+                    continue;
+                }
+
+                var txDate = item.TargetDate;
+                if (txDate < from) txDate = from;
+                if (txDate > to) txDate = to;
+
+                var newTx = new Transaction
+                {
+                    Id = Guid.NewGuid(),
+                    ProjectId = projectId,
+                    CategoryId = item.CategoryId,
+                    ExecutedByUserId = execUserId,
+                    Description = item.Description.Trim(),
+                    Amount = Math.Abs(item.Amount),
+                    Date = txDate,
+                    PaymentMethod = item.PaymentMethod,
+                    PaymentMethodLabel = string.IsNullOrWhiteSpace(item.PaymentMethodLabel) ? null : item.PaymentMethodLabel.Trim(),
+                    InstallmentGroupId = item.InstallmentGroupId,
+                    InstallmentNumber = item.InstallmentNumber,
+                    InstallmentsTotal = item.InstallmentsTotal,
+                    SavingsGoalId = item.SavingsGoalId
+                };
+                db.Transactions.Add(newTx);
+                existingInCycle.Add(newTx);
+                consumedExistingIds.Add(newTx.Id);
+                created++;
+            }
+
+            await db.SaveChangesAsync();
+            await dbTx.CommitAsync();
+
+            var msg = created > 0
+                ? $"הועברו {created} חיובים קבועים לחודש {req.TargetMonth}/{req.TargetYear}" + (skipped > 0 ? $" ({skipped} כבר היו קיימים)" : "")
+                : (skipped > 0 ? $"כל {skipped} החיובים הקבועים כבר קיימים בחודש {req.TargetMonth}/{req.TargetYear}" : "לא נוספו חיובים קבועים");
+
+            return Ok(new CarryoverRecurringResultDto(created, skipped, msg));
+        }
+        catch (Exception ex)
+        {
+            await dbTx.RollbackAsync();
+            return StatusCode(500, $"שגיאה בהעברת חיובים קבועים: {ex.Message}");
+        }
+    }
 }
 
 public static class PeriodMath

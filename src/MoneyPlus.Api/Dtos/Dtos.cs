@@ -366,6 +366,32 @@ public record ApplyCreditCardReconciliationResultDto(
     string Message
 );
 
+public record CarryoverRecurringItemDto(
+    Guid CategoryId,
+    Guid ExecutedByUserId,
+    string Description,
+    decimal Amount,
+    DateOnly TargetDate,
+    PaymentMethodKind PaymentMethod,
+    string? PaymentMethodLabel,
+    Guid? InstallmentGroupId = null,
+    int? InstallmentNumber = null,
+    int? InstallmentsTotal = null,
+    Guid? SavingsGoalId = null
+);
+
+public record CarryoverRecurringRequest(
+    int TargetYear,
+    int TargetMonth,
+    List<CarryoverRecurringItemDto> Items
+);
+
+public record CarryoverRecurringResultDto(
+    int CreatedCount,
+    int SkippedDuplicateCount,
+    string Message
+);
+
 // === Savings Goals (יעדי חיסכון חכמים) ===
 
 public record SavingsSchedulePointDto(
