@@ -1,6 +1,6 @@
 namespace MoneyPlus.Core.Entities;
 
-public enum BudgetPeriodicity { Weekly, Monthly, Annual, OneTime }
+public enum BudgetPeriodicity { Weekly, Monthly, Annual, OneTime, BiMonthly }
 
 public enum ReceiptType { FixedSalary, Bonus, Reimbursement, Other }
 

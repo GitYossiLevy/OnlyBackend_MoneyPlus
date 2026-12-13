@@ -240,7 +240,7 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         return Ok(new ProjectDto(p.Id, p.Name, p.DefaultCurrency, p.CycleStartDay, p.GetPaymentMethods(), p.DailyReminderTime, string.IsNullOrWhiteSpace(p.ProjectType) ? "התנהלות חודשית" : p.ProjectType, p.GetInactivePaymentMethods()));
     }
 
-    public record AssignPaymentMethodProjectsRequest(string MethodName, List<Guid> ActiveProjectIds);
+    public record AssignPaymentMethodProjectsRequest(string MethodName, List<Guid> ActiveProjectIds, string? PreviousMethodName = null);
 
     private static string StripMethodEmoji(string raw) =>
         System.Text.RegularExpressions.Regex.Replace(raw.Trim(), @"^[\p{Cs}\p{So}\p{Sk}\p{Sm}\s]+", "").Trim();
@@ -284,12 +284,34 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
             .ToListAsync();
 
         var methodNoEmoji = StripMethodEmoji(methodClean);
+        var prevClean = req.PreviousMethodName?.Trim() ?? "";
+        var hasRename = !string.IsNullOrWhiteSpace(prevClean) && !IsSameMethodLabel(prevClean, methodClean);
+        var prevNoEmoji = hasRename ? StripMethodEmoji(prevClean) : "";
 
         foreach (var p in projects)
         {
             var methods = p.GetPaymentMethods();
             var inactives = p.GetInactivePaymentMethods();
             var shouldBeActive = activeSet.Contains(p.Id);
+
+            // אם שונה שם/בעלים של הכרטיס — נקה את השם הישן מכל הפרויקטים ועדכן תנועות היסטוריות כדי למנוע כפילויות
+            if (hasRename)
+            {
+                methods.RemoveAll(m => IsSameMethodLabel(m, prevClean));
+                inactives.RemoveAll(m => IsSameMethodLabel(m, prevClean));
+                var oldTxs = await db.Transactions
+                    .Where(t => t.ProjectId == p.Id && t.PaymentMethodLabel != null)
+                    .ToListAsync();
+                foreach (var t in oldTxs)
+                {
+                    if (t.PaymentMethodLabel != null &&
+                        (t.PaymentMethodLabel.Equals(prevClean, StringComparison.OrdinalIgnoreCase) ||
+                         (!string.IsNullOrEmpty(prevNoEmoji) && StripMethodEmoji(t.PaymentMethodLabel).Equals(prevNoEmoji, StringComparison.OrdinalIgnoreCase))))
+                    {
+                        t.PaymentMethodLabel = methodClean;
+                    }
+                }
+            }
 
             if (shouldBeActive)
             {

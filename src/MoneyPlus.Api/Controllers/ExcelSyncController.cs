@@ -692,6 +692,7 @@ public class ExcelSyncController(AppDbContext db, IPdfReportParser pdfParser) : 
                         }
 
                         var periodicity = freq.Contains("שבועי") ? BudgetPeriodicity.Weekly
+                            : (freq.Contains("דו חודשי") || freq.Contains("דו-חודשי") || freq.Contains("דו־חודשי")) ? BudgetPeriodicity.BiMonthly
                             : freq.Contains("חד פעמי") ? BudgetPeriodicity.OneTime
                             : BudgetPeriodicity.Monthly;
 
