@@ -193,18 +193,22 @@ public class FinancialInsightsService(AppDbContext db) : IFinancialInsightsServi
 
         if (month.HasValue)
         {
-            plannedIncomeTotal = incCatsList.Sum(c => c.GetPlannedForMonth(year, month.Value, incProjMax));
+            var activeIncCatIdsMonth = incomes.Select(i => i.IncomeCategoryId).ToHashSet();
+            var activeIncCatsMonth = incCatsList
+                .Where(c => c.IsActiveInMonth(year, month.Value, activeIncCatIdsMonth.Contains(c.Id), incProjMax))
+                .ToList();
+            plannedIncomeTotal = activeIncCatsMonth.Sum(c => c.GetPlannedForMonth(year, month.Value, incProjMax));
             plannedDebtTotal = debtCategories.Sum(c => c.GetPlannedForMonth(year, month.Value, expProjMax));
 
             if (isCurrentOrFuturePeriod)
             {
-                // הכנסה אפקטיבית: לכל קטגוריית הכנסה לוקחים Max(בפועל, מתוכנן) + הכנסות ללא קטגוריה משויכת
+                // הכנסה אפקטיבית: לכל קטגוריית הכנסה פעילה לוקחים Max(בפועל, מתוכנן) + הכנסות ללא קטגוריה משויכת
                 var incByCat = incomes
                     .GroupBy(i => i.IncomeCategoryId)
                     .ToDictionary(g => g.Key, g => g.Sum(x => x.ActualAmount));
                 decimal perCatEffectiveInc = 0m;
                 var accountedIncCats = new HashSet<Guid>();
-                foreach (var ic in incCatsList)
+                foreach (var ic in activeIncCatsMonth)
                 {
                     accountedIncCats.Add(ic.Id);
                     var act = incByCat.GetValueOrDefault(ic.Id, 0m);
@@ -270,7 +274,10 @@ public class FinancialInsightsService(AppDbContext db) : IFinancialInsightsServi
                     if (mEnd >= todayIl)
                     {
                         // המחזור הפעיל כרגע
-                        var mPlnInc = incCatsList.Sum(c => c.GetPlannedForMonth(year, m, incProjMax));
+                        var mActiveIncCatIds = mIncs.Select(i => i.IncomeCategoryId).ToHashSet();
+                        var mPlnInc = incCatsList
+                            .Where(c => c.IsActiveInMonth(year, m, mActiveIncCatIds.Contains(c.Id), incProjMax))
+                            .Sum(c => c.GetPlannedForMonth(year, m, incProjMax));
                         var mPlnDebt = debtCategories.Sum(c => c.GetPlannedForMonth(year, m, expProjMax));
                         var effMInc = Math.Max(mActInc, mPlnInc);
                         var effMDebt = Math.Max(mActDebt, mPlnDebt);

@@ -269,6 +269,7 @@ using (var scope = app.Services.CreateScope())
                 ALTER TABLE ""Transactions"" ADD COLUMN IF NOT EXISTS ""ReconciledAtUtc"" timestamp with time zone NULL;
                 ALTER TABLE ""Transactions"" ADD COLUMN IF NOT EXISTS ""ReconciledCardLabel"" text NULL;
                 ALTER TABLE ""Transactions"" ADD COLUMN IF NOT EXISTS ""ReconciledFingerprint"" text NULL;
+                ALTER TABLE ""AppUsers"" ADD COLUMN IF NOT EXISTS ""DailyReminderTime"" text NULL;
                 CREATE TABLE IF NOT EXISTS ""MerchantCategoryRules"" (
                     ""Id"" uuid NOT NULL PRIMARY KEY,
                     ""ProjectId"" uuid NOT NULL REFERENCES ""Projects""(""Id"") ON DELETE CASCADE,
@@ -353,6 +354,7 @@ using (var scope = app.Services.CreateScope())
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Transactions ADD COLUMN ReconciledAtUtc TEXT;"); } catch { }
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Transactions ADD COLUMN ReconciledCardLabel TEXT;"); } catch { }
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Transactions ADD COLUMN ReconciledFingerprint TEXT;"); } catch { }
+        try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE AppUsers ADD COLUMN DailyReminderTime TEXT;"); } catch { }
     }
 
     if (!isPostgres)

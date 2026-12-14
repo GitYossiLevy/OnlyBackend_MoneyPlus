@@ -45,7 +45,7 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
     private AuthResponse Issue(AppUser u)
     {
         var (token, exp) = tokens.Create(u);
-        return new AuthResponse(token, exp, new AccountDto(u.Id, u.Email, u.DisplayName));
+        return new AuthResponse(token, exp, new AccountDto(u.Id, u.Email, u.DisplayName, u.DailyReminderTime));
     }
 
     [AllowAnonymous, HttpPost("register")]
@@ -97,7 +97,7 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
     {
         var id = User.GetUserId();
         var u = id is null ? null : await db.AppUsers.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id.Value);
-        return u is null ? Unauthorized() : new AccountDto(u.Id, u.Email, u.DisplayName);
+        return u is null ? Unauthorized() : new AccountDto(u.Id, u.Email, u.DisplayName, u.DailyReminderTime);
     }
 
     public record UpdateProfileRequest(string DisplayName);
@@ -112,7 +112,40 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         if (u is null) return NotFound();
         u.DisplayName = r.DisplayName.Trim();
         await db.SaveChangesAsync();
-        return Ok(new AccountDto(u.Id, u.Email, u.DisplayName));
+        return Ok(new AccountDto(u.Id, u.Email, u.DisplayName, u.DailyReminderTime));
+    }
+
+    public record UpdateDailyReminderRequest(string? DailyReminderTime);
+
+    /// <summary>עדכון שעת תזכורת יומית אישית למשתמש המחובר בלבד (HH:mm או null לכיבוי).</summary>
+    [Authorize]
+    [HttpPut("me/daily-reminder")]
+    public async Task<ActionResult<AccountDto>> UpdateDailyReminder(UpdateDailyReminderRequest r)
+    {
+        var id = User.GetUserId();
+        if (id is null) return Unauthorized();
+        var u = await db.AppUsers.FindAsync(id.Value);
+        if (u is null) return NotFound();
+
+        var raw = r.DailyReminderTime?.Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            u.DailyReminderTime = null;
+        }
+        else
+        {
+            var parts = raw.Split(':');
+            if (parts.Length != 2
+                || !int.TryParse(parts[0], out var hh) || hh < 0 || hh > 23
+                || !int.TryParse(parts[1], out var mm) || mm < 0 || mm > 59)
+            {
+                return BadRequest(new { message = "פורמט שעה לא תקין (יש להזין HH:mm)" });
+            }
+            u.DailyReminderTime = $"{hh:D2}:{mm:D2}";
+        }
+
+        await db.SaveChangesAsync();
+        return Ok(new AccountDto(u.Id, u.Email, u.DisplayName, u.DailyReminderTime));
     }
 
     public record UserProjectPermissionDto(Guid ProjectId, bool IsTransactionExecutor);

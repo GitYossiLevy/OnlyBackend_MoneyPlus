@@ -384,6 +384,8 @@ public class AppUser
     public required string DisplayName { get; set; }
     public string? PasswordResetCodeHash { get; set; }
     public DateTime? PasswordResetExpiresAtUtc { get; set; }
+    /// <summary>שעת תזכורת יומית אישית להזנת הוצאות (פורמט HH:mm או null לכיבוי).</summary>
+    public string? DailyReminderTime { get; set; }
     public DateTime CreatedAt { get; init; } = DateTime.UtcNow;
 }
 

@@ -51,7 +51,7 @@ public class ReportController(AppDbContext db) : ControllerBase
         }
         var actualInc = incomes.Sum(i => i.ActualAmount);
 
-        var plannedBal = plannedInc - plannedExp;
+        var plannedBal = plannedInc - plannedExp - plannedCapital;
         var operatingBal = actualInc - actualExp; // עודף תפעולי שוטף (הכנסות מול הוצאות צריכה)
         var actualBal = operatingBal - actualCapital; // שינוי נטו בעו"ש (מפחית הוצאות צריכה והעברות לחיסכון)
         var balGap = actualBal - plannedBal;
@@ -99,6 +99,7 @@ public class ReportController(AppDbContext db) : ControllerBase
         decimal totalActualInc = 0;
         decimal totalPlannedExp = 0;
         decimal totalActualExp = 0;
+        decimal totalPlannedCapital = 0;
         decimal totalActualCapital = 0;
 
         for (int m = 1; m <= 12; m++)
@@ -108,6 +109,7 @@ public class ReportController(AppDbContext db) : ControllerBase
             var mInc = allYearIncomes.Where(i => i.Date >= from && i.Date <= to).ToList();
 
             var plannedExpMonth = opCats.Sum(c => c.GetPlannedForMonth(year, m, expProjMax));
+            var plannedCapitalMonth = capCats.Sum(c => c.GetPlannedForMonth(year, m, expProjMax));
             var actualExp = mTx.Where(t => !capCatIds.Contains(t.CategoryId)).Sum(t => t.Amount);
             var actualCapital = mTx.Where(t => capCatIds.Contains(t.CategoryId)).Sum(t => t.Amount);
 
@@ -122,7 +124,7 @@ public class ReportController(AppDbContext db) : ControllerBase
             }
             var actualInc = mInc.Sum(i => i.ActualAmount);
 
-            var plannedBal = plannedInc - plannedExpMonth;
+            var plannedBal = plannedInc - plannedExpMonth - plannedCapitalMonth;
             var operatingBal = actualInc - actualExp;
             var actualBal = operatingBal - actualCapital;
             var balGap = actualBal - plannedBal;
@@ -132,6 +134,7 @@ public class ReportController(AppDbContext db) : ControllerBase
             totalActualInc += actualInc;
             totalPlannedExp += plannedExpMonth;
             totalActualExp += actualExp;
+            totalPlannedCapital += plannedCapitalMonth;
             totalActualCapital += actualCapital;
 
             monthsList.Add(new MonthOverviewDto(
@@ -149,12 +152,13 @@ public class ReportController(AppDbContext db) : ControllerBase
             ));
         }
 
-        var totalPlannedBal = totalPlannedInc - totalPlannedExp;
+        var totalPlannedBal = totalPlannedInc - totalPlannedExp - totalPlannedCapital;
         var totalActualBal = totalActualInc - (totalActualExp + totalActualCapital);
-        var avgMonthlyBal = Math.Round(totalActualBal / 12, 1);
+        var activeMonths = monthsList.Where(m => m.ActualIncome > 0 || m.ActualExpenses > 0 || m.ActualCapitalTransfers > 0).ToList();
+        var avgMonthlyBal = activeMonths.Count > 0 ? Math.Round(totalActualBal / activeMonths.Count, 1) : 0m;
         var annualSavingsRate = totalActualInc > 0 ? Math.Round((totalActualInc - totalActualExp) / totalActualInc * 100, 1) : 0;
-        var posCount = monthsList.Count(m => m.ActualBalance >= 0);
-        var negCount = monthsList.Count(m => m.ActualBalance < 0);
+        var posCount = activeMonths.Count(m => m.ActualBalance >= 0);
+        var negCount = activeMonths.Count(m => m.ActualBalance < 0);
 
         return new AnnualOverviewDto(
             year,
