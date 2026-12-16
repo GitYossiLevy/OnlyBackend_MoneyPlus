@@ -12,7 +12,7 @@ namespace MoneyPlus.Api.Controllers;
 [Route("api/projects")]
 public class ProjectsController(AppDbContext db, ILogger<ProjectsController> logger) : ControllerBase
 {
-    public record ProjectDto(Guid Id, string Name, string DefaultCurrency, int CycleStartDay, List<string> PaymentMethods, string? DailyReminderTime, string ProjectType = "התנהלות חודשית", List<string>? InactivePaymentMethods = null, string PlanningBasis = "smart");
+    public record ProjectDto(Guid Id, string Name, string DefaultCurrency, int CycleStartDay, List<string> PaymentMethods, string? DailyReminderTime, string ProjectType = "התנהלות חודשית", List<string>? InactivePaymentMethods = null, string PlanningBasis = "smart", string? DefaultPaymentMethod = null, string? MyDefaultPaymentMethod = null);
     public record CreateProjectRequest(string Name, string? DefaultCurrency, int? CycleStartDay, List<string>? PaymentMethods, string? DailyReminderTime, string? ProjectType, List<string>? InactivePaymentMethods = null, string? PlanningBasis = null);
 
     private static string NormalizePlanningBasis(string? basis) => basis?.Trim() switch
@@ -23,7 +23,7 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         _ => "smart"
     };
 
-    private static ProjectDto ToProjectDto(Project p) => new(
+    private static ProjectDto ToProjectDto(Project p, string? myDefaultPaymentMethod = null) => new(
         p.Id,
         p.Name,
         p.DefaultCurrency,
@@ -32,26 +32,38 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         p.DailyReminderTime,
         string.IsNullOrWhiteSpace(p.ProjectType) ? "התנהלות חודשית" : p.ProjectType,
         p.GetInactivePaymentMethods(),
-        NormalizePlanningBasis(p.PlanningBasis)
+        NormalizePlanningBasis(p.PlanningBasis),
+        string.IsNullOrWhiteSpace(p.DefaultPaymentMethod) ? null : p.DefaultPaymentMethod.Trim(),
+        string.IsNullOrWhiteSpace(myDefaultPaymentMethod) ? null : myDefaultPaymentMethod.Trim()
     );
 
     [HttpGet]
     public async Task<List<ProjectDto>> Get()
     {
         var uid = User.GetUserId();
-        var projects = await db.ProjectMembers.AsNoTracking().Where(m => m.AppUserId == uid && m.Project.IsActive)
+        var items = await db.ProjectMembers.AsNoTracking().Where(m => m.AppUserId == uid && m.Project.IsActive)
             .OrderBy(m => m.Project.CreatedAt)
-            .Select(m => m.Project).ToListAsync();
+            .Select(m => new { m.Project, m.DefaultPaymentMethod })
+            .ToListAsync();
 
-        return projects.Select(ToProjectDto).ToList();
+        return items.Select(x => ToProjectDto(x.Project, x.DefaultPaymentMethod)).ToList();
     }
 
     [HttpGet("{projectId:guid}")]
     public async Task<ActionResult<ProjectDto>> GetById(Guid projectId)
     {
+        var uid = User.GetUserId();
         var p = await db.Projects.AsNoTracking().FirstOrDefaultAsync(x => x.Id == projectId && x.IsActive);
         if (p is null) return NotFound();
-        return Ok(ToProjectDto(p));
+        string? myDefault = null;
+        if (uid.HasValue)
+        {
+            myDefault = await db.ProjectMembers.AsNoTracking()
+                .Where(m => m.ProjectId == projectId && m.AppUserId == uid.Value)
+                .Select(m => m.DefaultPaymentMethod)
+                .FirstOrDefaultAsync();
+        }
+        return Ok(ToProjectDto(p, myDefault));
     }
 
     [HttpPost]
@@ -108,7 +120,7 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         return CreatedAtAction(nameof(Get), ToProjectDto(p));
     }
 
-    public record UpdateProjectRequest(string? Name, string? DefaultCurrency, int? CycleStartDay, List<string>? PaymentMethods, string? DailyReminderTime, string? ProjectType, List<string>? InactivePaymentMethods = null, string? PlanningBasis = null);
+    public record UpdateProjectRequest(string? Name, string? DefaultCurrency, int? CycleStartDay, List<string>? PaymentMethods, string? DailyReminderTime, string? ProjectType, List<string>? InactivePaymentMethods = null, string? PlanningBasis = null, string? DefaultPaymentMethod = null, bool ClearDefaultPaymentMethod = false);
 
     [HttpPut("{projectId:guid}")]
     public async Task<ActionResult<ProjectDto>> Update(Guid projectId, [FromBody] UpdateProjectRequest r)
@@ -120,6 +132,10 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         if (!string.IsNullOrWhiteSpace(r.DefaultCurrency)) p.DefaultCurrency = r.DefaultCurrency.Trim();
         if (r.CycleStartDay.HasValue) p.CycleStartDay = Math.Clamp(r.CycleStartDay.Value, 1, 28);
         if (!string.IsNullOrWhiteSpace(r.PlanningBasis)) p.PlanningBasis = NormalizePlanningBasis(r.PlanningBasis);
+        if (r.ClearDefaultPaymentMethod)
+            p.DefaultPaymentMethod = null;
+        else if (r.DefaultPaymentMethod is not null)
+            p.DefaultPaymentMethod = string.IsNullOrWhiteSpace(r.DefaultPaymentMethod) ? null : r.DefaultPaymentMethod.Trim();
         if (r.PaymentMethods is not null)
         {
             var oldMethods = p.GetPaymentMethods();
@@ -237,7 +253,34 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         }
 
         await db.SaveChangesAsync();
-        return Ok(new ProjectDto(p.Id, p.Name, p.DefaultCurrency, p.CycleStartDay, p.GetPaymentMethods(), p.DailyReminderTime, string.IsNullOrWhiteSpace(p.ProjectType) ? "התנהלות חודשית" : p.ProjectType, p.GetInactivePaymentMethods()));
+        var callerUid = User.GetUserId();
+        string? callerDefaultPm = null;
+        if (callerUid.HasValue)
+        {
+            callerDefaultPm = await db.ProjectMembers.AsNoTracking()
+                .Where(m => m.ProjectId == projectId && m.AppUserId == callerUid.Value)
+                .Select(m => m.DefaultPaymentMethod)
+                .FirstOrDefaultAsync();
+        }
+        return Ok(ToProjectDto(p, callerDefaultPm));
+    }
+
+    public record UpdateMyDefaultPaymentMethodRequest(string? DefaultPaymentMethod);
+
+    /// <summary>עדכון אמצעי תשלום ברירת מחדל אישי למשתמש המחובר בפרויקט זה.</summary>
+    [HttpPut("{projectId:guid}/my-default-payment-method")]
+    public async Task<ActionResult<ProjectDto>> UpdateMyDefaultPaymentMethod(Guid projectId, [FromBody] UpdateMyDefaultPaymentMethodRequest r)
+    {
+        var uid = User.GetUserId();
+        if (uid is null) return Unauthorized();
+        var member = await db.ProjectMembers
+            .Include(m => m.Project)
+            .FirstOrDefaultAsync(m => m.ProjectId == projectId && m.AppUserId == uid.Value);
+        if (member is null || member.Project is null) return NotFound();
+
+        member.DefaultPaymentMethod = string.IsNullOrWhiteSpace(r.DefaultPaymentMethod) ? null : r.DefaultPaymentMethod.Trim();
+        await db.SaveChangesAsync();
+        return Ok(ToProjectDto(member.Project, member.DefaultPaymentMethod));
     }
 
     public record AssignPaymentMethodProjectsRequest(string MethodName, List<Guid> ActiveProjectIds, string? PreviousMethodName = null);
@@ -362,7 +405,7 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
         }
 
         await db.SaveChangesAsync();
-        return Ok(projects.Select(ToProjectDto).ToList());
+        return Ok(projects.Select(p => ToProjectDto(p)).ToList());
     }
 }
 

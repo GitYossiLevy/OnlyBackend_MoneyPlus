@@ -357,7 +357,7 @@ public class IncomesController(AppDbContext db, IHubContext<BudgetHub> hub) : Co
         else return BadRequest("יש לבחור קטגוריית הכנסה או להזין חדשה");
 
         if (cat is null) return BadRequest("קטגוריית הכנסה לא נמצאה");
-        if (r.Amount <= 0) return BadRequest("סכום הכנסה לא תקין");
+        if (r.Amount == 0) return BadRequest("סכום הכנסה חייב להיות שונה מ-0");
         if (string.IsNullOrWhiteSpace(r.Description)) return BadRequest("תיאור ההכנסה הינו שדה חובה");
 
         var desc = r.Description.Trim();
@@ -402,7 +402,7 @@ public class IncomesController(AppDbContext db, IHubContext<BudgetHub> hub) : Co
     [HttpPut("{incomeId:guid}")]
     public async Task<ActionResult<IncomeDto>> Update(Guid projectId, Guid incomeId, UpdateIncomeRequest r)
     {
-        if (r.Amount <= 0) return BadRequest("סכום הכנסה לא תקין");
+        if (r.Amount == 0) return BadRequest("סכום הכנסה חייב להיות שונה מ-0");
         if (string.IsNullOrWhiteSpace(r.Description)) return BadRequest("תיאור ההכנסה הינו שדה חובה");
 
         var cat = await db.IncomeCategories.FirstOrDefaultAsync(c => c.ProjectId == projectId && c.Id == r.IncomeCategoryId);
@@ -601,7 +601,7 @@ public class TransactionsController(AppDbContext db, IHubContext<BudgetHub> hub)
     [HttpPost]
     public async Task<ActionResult<List<TransactionDto>>> Create(Guid projectId, CreateTransactionRequest r)
     {
-        if (r.Amount <= 0) return BadRequest("סכום לא תקין");
+        if (r.Amount == 0) return BadRequest("סכום חייב להיות שונה מ-0");
         var category = await db.Categories.FirstOrDefaultAsync(c => c.ProjectId == projectId && c.Id == r.CategoryId);
         var user = await db.ProjectUsers.FirstOrDefaultAsync(u => u.ProjectId == projectId && u.Id == r.ExecutedByUserId);
         if (category is null || user is null) return BadRequest("קטגוריה או משתמש לא נמצאו");
@@ -667,7 +667,7 @@ public class TransactionsController(AppDbContext db, IHubContext<BudgetHub> hub)
     [HttpPut("{transactionId:guid}")]
     public async Task<ActionResult<TransactionDto>> Update(Guid projectId, Guid transactionId, UpdateTransactionRequest r)
     {
-        if (r.Amount <= 0) return BadRequest("סכום לא תקין");
+        if (r.Amount == 0) return BadRequest("סכום חייב להיות שונה מ-0");
         var category = await db.Categories.FirstOrDefaultAsync(c => c.ProjectId == projectId && c.Id == r.CategoryId);
         var user = await db.ProjectUsers.FirstOrDefaultAsync(u => u.ProjectId == projectId && u.Id == r.ExecutedByUserId);
         if (category is null || user is null) return BadRequest("קטגוריה או משתמש לא נמצאו");

@@ -21,6 +21,8 @@ public class Project
     public string? DailyReminderTime { get; set; } = "20:30";
     public string? CustomPaymentMethodsJson { get; set; }
     public string? InactivePaymentMethodsJson { get; set; }
+    /// <summary>אמצעי תשלום ברירת מחדל לפרויקט (למשל העברה בנקאית / כרטיס אשראי).</summary>
+    public string? DefaultPaymentMethod { get; set; }
 
     public static readonly string[] DefaultPaymentMethods =
     [
@@ -397,6 +399,8 @@ public class ProjectMember
     public MemberRole Role { get; set; } = MemberRole.Member;
     /// <summary>האם המשתמש מופיע ברשימת מבצעי העסקאות (שותפים) של פרויקט זה.</summary>
     public bool IsTransactionExecutor { get; set; } = true;
+    /// <summary>אמצעי תשלום ברירת מחדל אישי למשתמש זה בפרויקט (גובר על ברירת המחדל של הפרויקט).</summary>
+    public string? DefaultPaymentMethod { get; set; }
 
     public Project Project { get; set; } = null!;
     public AppUser AppUser { get; set; } = null!;
