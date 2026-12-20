@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
+using MoneyPlus.Api.Controllers;
 using MoneyPlus.Api.Data;
 using MoneyPlus.Api.Dtos;
 using MoneyPlus.Core.Entities;
@@ -32,13 +33,13 @@ public class CreditCardReconciliationService(AppDbContext db) : ICreditCardRecon
         var project = await db.Projects.FirstOrDefaultAsync(p => p.Id == projectId)
             ?? throw new InvalidOperationException("פרויקט לא נמצא");
 
-        int cycleDay = project.CycleStartDay > 0 ? project.CycleStartDay : 1;
-        var startCycle = new DateOnly(year, month, cycleDay);
-        var endCycle = startCycle.AddMonths(1).AddDays(-1);
+        int cycleDay = Math.Clamp(project.CycleStartDay > 0 ? project.CycleStartDay : 1, 1, 28);
+        var (startCycle, endCycle) = PeriodMath.Range(year, month, cycleDay);
 
         // Calculate next cycle range to detect transactions accidentally entered in next month
-        var nextCycleStart = startCycle.AddMonths(1);
-        var nextCycleEnd = nextCycleStart.AddMonths(1).AddDays(-1);
+        var nextM = month == 12 ? 1 : month + 1;
+        var nextY = month == 12 ? year + 1 : year;
+        var (nextCycleStart, nextCycleEnd) = PeriodMath.Range(nextY, nextM, cycleDay);
 
         // Fetch all categories & users for quick lookup & suggestions
         var categories = await db.Categories.Where(c => c.ProjectId == projectId).ToListAsync();

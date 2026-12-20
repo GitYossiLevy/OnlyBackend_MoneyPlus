@@ -108,101 +108,111 @@ public class BackupController(AppDbContext db, ILogger<BackupController> logger)
         if (snapshot == null)
             return BadRequest(new { message = "קובץ הגיבוי ריק או לא תקין" });
 
-        // מחיקת נתונים קיימים או שחזור מלא
-        var existingTx = await db.Transactions.Where(t => t.ProjectId == projectId).ToListAsync();
-        var existingInc = await db.Incomes.Where(i => i.ProjectId == projectId).ToListAsync();
-        var existingCats = await db.Categories.Where(c => c.ProjectId == projectId).ToListAsync();
-        var existingIncCats = await db.IncomeCategories.Where(c => c.ProjectId == projectId).ToListAsync();
-
-        db.Transactions.RemoveRange(existingTx);
-        db.Incomes.RemoveRange(existingInc);
-        db.Categories.RemoveRange(existingCats);
-        db.IncomeCategories.RemoveRange(existingIncCats);
-        await db.SaveChangesAsync();
-
-        // שחזור קטגוריות
-        foreach (var c in snapshot.Categories)
+        await using var tx = await db.Database.BeginTransactionAsync();
+        try
         {
-            db.Categories.Add(new Category
-            {
-                Id = c.Id != Guid.Empty ? c.Id : Guid.NewGuid(),
-                ProjectId = projectId,
-                Name = c.Name,
-                Icon = c.Icon ?? "📋",
-                PlannedAmount = c.PlannedAmount,
-                Periodicity = c.Periodicity,
-                Notes = c.Notes
-            });
-        }
+            // מחיקת נתונים קיימים או שחזור מלא
+            var existingTx = await db.Transactions.Where(t => t.ProjectId == projectId).ToListAsync();
+            var existingInc = await db.Incomes.Where(i => i.ProjectId == projectId).ToListAsync();
+            var existingCats = await db.Categories.Where(c => c.ProjectId == projectId).ToListAsync();
+            var existingIncCats = await db.IncomeCategories.Where(c => c.ProjectId == projectId).ToListAsync();
 
-        // שחזור קטגוריות הכנסה
-        foreach (var ic in snapshot.IncomeCategories)
-        {
-            db.IncomeCategories.Add(new IncomeCategory
-            {
-                Id = ic.Id != Guid.Empty ? ic.Id : Guid.NewGuid(),
-                ProjectId = projectId,
-                Name = ic.Name,
-                Icon = ic.Icon ?? "🪙",
-                MonthlyPlannedAmount = ic.MonthlyPlannedAmount
-            });
-        }
-
-        await db.SaveChangesAsync();
-
-        // שחזור משתמש ברירת מחדל אם נדרש
-        var defaultUser = await db.ProjectUsers.FirstOrDefaultAsync(u => u.ProjectId == projectId);
-        if (defaultUser == null)
-        {
-            defaultUser = new ProjectUser
-            {
-                Id = Guid.NewGuid(),
-                ProjectId = projectId,
-                Name = "משתמש ראשי",
-                Role = "מנהל",
-                Avatar = "👤",
-                IsActiveDefault = true
-            };
-            db.ProjectUsers.Add(defaultUser);
+            db.Transactions.RemoveRange(existingTx);
+            db.Incomes.RemoveRange(existingInc);
+            db.Categories.RemoveRange(existingCats);
+            db.IncomeCategories.RemoveRange(existingIncCats);
             await db.SaveChangesAsync();
-        }
 
-        // שחזור הוצאות
-        foreach (var t in snapshot.Transactions)
-        {
-            db.Transactions.Add(new Transaction
+            // שחזור קטגוריות
+            foreach (var c in snapshot.Categories)
             {
-                Id = t.Id != Guid.Empty ? t.Id : Guid.NewGuid(),
-                ProjectId = projectId,
-                CategoryId = t.CategoryId,
-                ExecutedByUserId = t.ExecutedByUserId != Guid.Empty ? t.ExecutedByUserId : defaultUser.Id,
-                Description = t.Description,
-                Amount = t.Amount,
-                Date = t.Date,
-                PaymentMethod = t.PaymentMethod,
-                PaymentMethodLabel = t.PaymentMethodLabel,
-                InstallmentNumber = t.InstallmentNumber,
-                InstallmentsTotal = t.InstallmentsTotal
-            });
-        }
+                db.Categories.Add(new Category
+                {
+                    Id = c.Id != Guid.Empty ? c.Id : Guid.NewGuid(),
+                    ProjectId = projectId,
+                    Name = c.Name,
+                    Icon = c.Icon ?? "📋",
+                    PlannedAmount = c.PlannedAmount,
+                    Periodicity = c.Periodicity,
+                    Notes = c.Notes
+                });
+            }
 
-        // שחזור הכנסות
-        foreach (var i in snapshot.Incomes)
-        {
-            db.Incomes.Add(new ProjectIncome
+            // שחזור קטגוריות הכנסה
+            foreach (var ic in snapshot.IncomeCategories)
             {
-                Id = i.Id != Guid.Empty ? i.Id : Guid.NewGuid(),
-                ProjectId = projectId,
-                IncomeCategoryId = i.IncomeCategoryId,
-                Description = i.Description,
-                PlannedAmount = i.PlannedAmount,
-                ActualAmount = i.ActualAmount,
-                Date = i.Date,
-                ReceiptType = i.ReceiptType
-            });
-        }
+                db.IncomeCategories.Add(new IncomeCategory
+                {
+                    Id = ic.Id != Guid.Empty ? ic.Id : Guid.NewGuid(),
+                    ProjectId = projectId,
+                    Name = ic.Name,
+                    Icon = ic.Icon ?? "🪙",
+                    MonthlyPlannedAmount = ic.MonthlyPlannedAmount
+                });
+            }
 
-        await db.SaveChangesAsync();
+            await db.SaveChangesAsync();
+
+            // שחזור משתמש ברירת מחדל אם נדרש
+            var defaultUser = await db.ProjectUsers.FirstOrDefaultAsync(u => u.ProjectId == projectId);
+            if (defaultUser == null)
+            {
+                defaultUser = new ProjectUser
+                {
+                    Id = Guid.NewGuid(),
+                    ProjectId = projectId,
+                    Name = "משתמש ראשי",
+                    Role = "מנהל",
+                    Avatar = "👤",
+                    IsActiveDefault = true
+                };
+                db.ProjectUsers.Add(defaultUser);
+                await db.SaveChangesAsync();
+            }
+
+            // שחזור הוצאות
+            foreach (var t in snapshot.Transactions)
+            {
+                db.Transactions.Add(new Transaction
+                {
+                    Id = t.Id != Guid.Empty ? t.Id : Guid.NewGuid(),
+                    ProjectId = projectId,
+                    CategoryId = t.CategoryId,
+                    ExecutedByUserId = t.ExecutedByUserId != Guid.Empty ? t.ExecutedByUserId : defaultUser.Id,
+                    Description = t.Description,
+                    Amount = t.Amount,
+                    Date = t.Date,
+                    PaymentMethod = t.PaymentMethod,
+                    PaymentMethodLabel = t.PaymentMethodLabel,
+                    InstallmentNumber = t.InstallmentNumber,
+                    InstallmentsTotal = t.InstallmentsTotal
+                });
+            }
+
+            // שחזור הכנסות
+            foreach (var i in snapshot.Incomes)
+            {
+                db.Incomes.Add(new ProjectIncome
+                {
+                    Id = i.Id != Guid.Empty ? i.Id : Guid.NewGuid(),
+                    ProjectId = projectId,
+                    IncomeCategoryId = i.IncomeCategoryId,
+                    Description = i.Description,
+                    PlannedAmount = i.PlannedAmount,
+                    ActualAmount = i.ActualAmount,
+                    Date = i.Date,
+                    ReceiptType = i.ReceiptType
+                });
+            }
+
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
+        }
+        catch
+        {
+            await tx.RollbackAsync();
+            throw;
+        }
 
         return Ok(new
         {

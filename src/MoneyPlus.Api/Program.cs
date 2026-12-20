@@ -359,6 +359,44 @@ using (var scope = app.Services.CreateScope())
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE AppUsers ADD COLUMN DailyReminderTime TEXT;"); } catch { }
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE Projects ADD COLUMN DefaultPaymentMethod TEXT;"); } catch { }
         try { await db.Database.ExecuteSqlRawAsync("ALTER TABLE ProjectMembers ADD COLUMN DefaultPaymentMethod TEXT;"); } catch { }
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(@"
+                CREATE TABLE IF NOT EXISTS ""MerchantCategoryRules"" (
+                    ""Id"" TEXT NOT NULL PRIMARY KEY,
+                    ""ProjectId"" TEXT NOT NULL REFERENCES ""Projects""(""Id"") ON DELETE CASCADE,
+                    ""NormalizedMerchant"" TEXT NOT NULL,
+                    ""DisplayMerchant"" TEXT NOT NULL DEFAULT '',
+                    ""CategoryId"" TEXT NOT NULL REFERENCES ""Categories""(""Id"") ON DELETE CASCADE,
+                    ""PaymentMethodLabel"" TEXT NULL,
+                    ""HitCount"" INTEGER NOT NULL DEFAULT 1,
+                    ""CorrectionCount"" INTEGER NOT NULL DEFAULT 0,
+                    ""LastUsedAtUtc"" TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS ""IX_MerchantCategoryRules_ProjectId_NormalizedMerchant"" ON ""MerchantCategoryRules"" (""ProjectId"", ""NormalizedMerchant"");
+                CREATE TABLE IF NOT EXISTS ""CreditCardReconciliationSessions"" (
+                    ""Id"" TEXT NOT NULL PRIMARY KEY,
+                    ""ProjectId"" TEXT NOT NULL REFERENCES ""Projects""(""Id"") ON DELETE CASCADE,
+                    ""CardLabel"" TEXT NOT NULL,
+                    ""Year"" INTEGER NOT NULL,
+                    ""Month"" INTEGER NOT NULL,
+                    ""SourceFileName"" TEXT NULL,
+                    ""StatementTotalAmount"" TEXT NOT NULL DEFAULT '0',
+                    ""SystemTotalAmount"" TEXT NOT NULL DEFAULT '0',
+                    ""NetGap"" TEXT NOT NULL DEFAULT '0',
+                    ""MatchedCount"" INTEGER NOT NULL DEFAULT 0,
+                    ""DeltaCount"" INTEGER NOT NULL DEFAULT 0,
+                    ""MissingCount"" INTEGER NOT NULL DEFAULT 0,
+                    ""OrphansCount"" INTEGER NOT NULL DEFAULT 0,
+                    ""CrossCardCount"" INTEGER NOT NULL DEFAULT 0,
+                    ""Status"" TEXT NOT NULL DEFAULT 'Draft',
+                    ""SessionDataJson"" TEXT NOT NULL,
+                    ""CreatedAt"" TEXT NOT NULL,
+                    ""UpdatedAt"" TEXT NOT NULL
+                );
+            ");
+        }
+        catch { }
     }
 
     if (!isPostgres)

@@ -200,6 +200,8 @@ public class CapturedExpensesController(
         }
 
         var effectiveProjectId = req.TargetProjectId ?? projectId;
+        if (!accessiblePids.Contains(effectiveProjectId))
+            return Forbid();
         var category = await db.Categories.FirstOrDefaultAsync(c => c.Id == req.CategoryId && c.ProjectId == effectiveProjectId);
         if (category is null)
             return BadRequest("קטגוריה לא תקינה בפרויקט הנבחר");

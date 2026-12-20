@@ -40,11 +40,13 @@ public class CategoriesController(AppDbContext db, IHubContext<BudgetHub> hub) :
 
             var catsForMonth = await db.Categories.AsNoTracking().Where(c => c.ProjectId == projectId).OrderBy(c => c.SortOrder).ThenBy(c => c.Name).ToListAsync();
             var (from, to) = PeriodMath.Range(y, m, cycleDay);
-            var spent = await db.Transactions.AsNoTracking()
+            var monthTx = await db.Transactions.AsNoTracking()
                 .Where(t => t.ProjectId == projectId && t.Date >= from && t.Date <= to)
+                .Select(t => new { t.CategoryId, t.Amount })
+                .ToListAsync();
+            var spent = monthTx
                 .GroupBy(t => t.CategoryId)
-                .Select(g => new { g.Key, Sum = g.Sum(t => t.Amount) })
-                .ToDictionaryAsync(x => x.Key, x => x.Sum);
+                .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount));
 
             var projectMax = BudgetRolloverHelper.FindMaxMonth(catsForMonth.Select(c => c.GetMonthlyBudgets()));
             return catsForMonth

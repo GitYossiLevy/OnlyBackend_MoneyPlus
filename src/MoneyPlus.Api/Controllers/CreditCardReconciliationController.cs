@@ -283,7 +283,7 @@ public class CreditCardReconciliationController(
                         CategoryId = item.CategoryId,
                         ExecutedByUserId = item.ExecutedByUserId,
                         Description = item.Description.Trim(),
-                        Amount = Math.Abs(item.Amount),
+                        Amount = item.Amount,
                         Date = txDate,
                         PaymentMethod = item.InstallmentsTotal is > 1 ? PaymentMethodKind.Installments : PaymentMethodKind.CreditCard,
                         PaymentMethodLabel = string.IsNullOrWhiteSpace(item.PaymentMethodLabel) ? req.CardLabel : item.PaymentMethodLabel.Trim(),
@@ -309,7 +309,7 @@ public class CreditCardReconciliationController(
                     var existing = await db.Transactions.FirstOrDefaultAsync(t => t.Id == delta.TransactionId && t.ProjectId == projectId);
                     if (existing != null)
                     {
-                        existing.Amount = Math.Abs(delta.NewAmount);
+                        existing.Amount = delta.NewAmount;
                         if (delta.CategoryId.HasValue && delta.CategoryId.Value != Guid.Empty)
                             existing.CategoryId = delta.CategoryId.Value;
                         if (!string.IsNullOrWhiteSpace(delta.NewPaymentMethodLabel))
@@ -340,8 +340,8 @@ public class CreditCardReconciliationController(
                         existing.PaymentMethodLabel = string.IsNullOrWhiteSpace(cross.NewPaymentMethodLabel) ? req.CardLabel : cross.NewPaymentMethodLabel.Trim();
                         if (cross.CategoryId.HasValue && cross.CategoryId.Value != Guid.Empty)
                             existing.CategoryId = cross.CategoryId.Value;
-                        if (cross.NewAmount.HasValue && cross.NewAmount.Value > 0)
-                            existing.Amount = Math.Abs(cross.NewAmount.Value);
+                        if (cross.NewAmount.HasValue && cross.NewAmount.Value != 0)
+                            existing.Amount = cross.NewAmount.Value;
                         // לעולם לא למשוך תנועה קיימת אחורה אל מחוץ למחזור החיוב הנוכחי
                         if (cross.NewDate.HasValue && cross.NewDate.Value >= cycleStart && cross.NewDate.Value <= cycleEnd)
                             existing.Date = cross.NewDate.Value;

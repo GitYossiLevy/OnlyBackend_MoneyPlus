@@ -77,7 +77,7 @@ public class ProjectsController(AppDbContext db, ILogger<ProjectsController> log
             Name = r.Name.Trim(),
             ProjectType = string.IsNullOrWhiteSpace(r.ProjectType) ? "התנהלות חודשית" : r.ProjectType.Trim(),
             DefaultCurrency = r.DefaultCurrency ?? "ILS",
-            CycleStartDay = r.CycleStartDay ?? 10,
+            CycleStartDay = Math.Clamp(r.CycleStartDay ?? 10, 1, 28),
             DailyReminderTime = r.DailyReminderTime ?? "20:30"
         };
         if (r.PaymentMethods is not null && r.PaymentMethods.Count > 0)

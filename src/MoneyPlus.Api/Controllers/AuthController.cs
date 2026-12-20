@@ -204,13 +204,15 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         if (await db.AppUsers.AnyAsync(u => u.Email == email))
             return Conflict(new { message = "כתובת האימייל כבר רשומה במערכת" });
 
-        // המנהל היוצר רשאי לשייך רק פרויקטים פעילים שהוא עצמו חבר בהם
+        // המנהל היוצר רשאי לשייך רק פרויקטים פעילים שהוא עצמו Owner בהם
         var callerProjectIds = await db.ProjectMembers
             .AsNoTracking()
-            .Where(m => m.AppUserId == callerId.Value && m.Project.IsActive)
+            .Where(m => m.AppUserId == callerId.Value && m.Role == MemberRole.Owner && m.Project.IsActive)
             .Select(m => m.ProjectId)
             .Distinct()
             .ToListAsync();
+        if (callerProjectIds.Count == 0)
+            return Forbid();
         var callerProjectSet = callerProjectIds.ToHashSet();
 
         var permMap = BuildPermissionMap(r.ProjectIds, r.ProjectPermissions, callerProjectSet);
@@ -264,20 +266,33 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         return Ok(new SystemUserDto(newUser.Id, newUser.Email, newUser.DisplayName, newUser.CreatedAt, assignedProjectIds, permsDto));
     }
 
-    /// <summary>רשימת כל משתמשי המערכת הרשומים כולל הפרויקטים הפעילים המורשים לכל משתמש.</summary>
+    /// <summary>רשימת משתמשי המערכת השותפים לפרויקטים הפעילים של המשתמש המחובר.</summary>
     [Authorize]
     [HttpGet("users")]
     public async Task<ActionResult<List<SystemUserDto>>> GetUsers()
     {
-        var users = await db.AppUsers
+        var callerId = User.GetUserId();
+        if (callerId is null) return Unauthorized();
+
+        var callerPids = await db.ProjectMembers
             .AsNoTracking()
-            .OrderBy(u => u.CreatedAt)
+            .Where(m => m.AppUserId == callerId.Value && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
             .ToListAsync();
 
         var memberships = await db.ProjectMembers
             .AsNoTracking()
-            .Where(m => m.Project.IsActive)
+            .Where(m => callerPids.Contains(m.ProjectId) && m.Project.IsActive)
             .Select(m => new { m.AppUserId, m.ProjectId, m.IsTransactionExecutor })
+            .ToListAsync();
+
+        var visibleUserIds = memberships.Select(m => m.AppUserId).Append(callerId.Value).ToHashSet();
+
+        var users = await db.AppUsers
+            .AsNoTracking()
+            .Where(u => visibleUserIds.Contains(u.Id))
+            .OrderBy(u => u.CreatedAt)
             .ToListAsync();
 
         var permsByUser = memberships
@@ -300,14 +315,32 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         return Ok(result);
     }
 
+    private async Task<bool> IsCallerOwnerOnSharedProjectAsync(Guid callerId, Guid targetUserId)
+    {
+        var callerOwnerPids = await db.ProjectMembers
+            .AsNoTracking()
+            .Where(m => m.AppUserId == callerId && m.Role == MemberRole.Owner && m.Project.IsActive)
+            .Select(m => m.ProjectId)
+            .Distinct()
+            .ToListAsync();
+        if (callerOwnerPids.Count == 0) return false;
+        return await db.ProjectMembers
+            .AsNoTracking()
+            .AnyAsync(m => m.AppUserId == targetUserId && callerOwnerPids.Contains(m.ProjectId));
+    }
+
     /// <summary>עריכת פרטי משתמש מערכת (שם תצוגה, אימייל).</summary>
     [Authorize]
     [HttpPut("users/{userId:guid}")]
     public async Task<ActionResult<SystemUserDto>> UpdateUser(Guid userId, UpdateUserRequest r)
     {
         var callerId = User.GetUserId();
+        if (callerId is null) return Unauthorized();
         var targetUser = await db.AppUsers.FindAsync(userId);
         if (targetUser is null) return NotFound(new { message = "משתמש לא נמצא" });
+
+        if (callerId.Value != userId && !await IsCallerOwnerOnSharedProjectAsync(callerId.Value, userId))
+            return Forbid();
 
         var oldDisplayName = targetUser.DisplayName;
         if (!string.IsNullOrWhiteSpace(r.DisplayName))
@@ -369,13 +402,15 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
         var targetUser = await db.AppUsers.FindAsync(userId);
         if (targetUser is null) return NotFound(new { message = "משתמש לא נמצא" });
 
-        // המנהל המעדכן רשאי לנהל גישה רק לפרויקטים פעילים שהוא עצמו חבר בהם (מניעת הסלמת הרשאות)
+        // המנהל המעדכן רשאי לנהל גישה רק לפרויקטים פעילים שהוא עצמו Owner בהם (מניעת הסלמת הרשאות)
         var callerProjectIds = await db.ProjectMembers
             .AsNoTracking()
-            .Where(m => m.AppUserId == callerId.Value && m.Project.IsActive)
+            .Where(m => m.AppUserId == callerId.Value && m.Role == MemberRole.Owner && m.Project.IsActive)
             .Select(m => m.ProjectId)
             .Distinct()
             .ToListAsync();
+        if (callerProjectIds.Count == 0)
+            return Forbid();
         var callerProjectSet = callerProjectIds.ToHashSet();
 
         var permMap = BuildPermissionMap(r.ProjectIds, r.ProjectPermissions, callerProjectSet);
@@ -488,11 +523,15 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
     public async Task<IActionResult> ResetPassword(Guid userId, AdminResetPasswordRequest r)
     {
         var callerId = User.GetUserId();
+        if (callerId is null) return Unauthorized();
         var (isValid, passError) = ValidatePassword(r.NewPassword);
         if (!isValid) return BadRequest(new { message = passError });
 
         var targetUser = await db.AppUsers.FindAsync(userId);
         if (targetUser is null) return NotFound(new { message = "משתמש לא נמצא" });
+
+        if (callerId.Value != userId && !await IsCallerOwnerOnSharedProjectAsync(callerId.Value, userId))
+            return Forbid();
 
         targetUser.PasswordHash = PasswordHasher.Hash(r.NewPassword);
         await db.SaveChangesAsync();
@@ -509,11 +548,15 @@ public class AuthController(AppDbContext db, ITokenService tokens, IEmailSender 
     public async Task<IActionResult> DeleteSystemUser(Guid userId)
     {
         var callerId = User.GetUserId();
+        if (callerId is null) return Unauthorized();
         if (callerId == userId)
             return BadRequest(new { message = "לא ניתן למחוק את המשתמש המחובר כעת למערכת" });
 
         var targetUser = await db.AppUsers.FindAsync(userId);
         if (targetUser is null) return NotFound(new { message = "משתמש לא נמצא" });
+
+        if (!await IsCallerOwnerOnSharedProjectAsync(callerId.Value, userId))
+            return Forbid();
 
         var totalUsers = await db.AppUsers.CountAsync();
         if (totalUsers <= 1)

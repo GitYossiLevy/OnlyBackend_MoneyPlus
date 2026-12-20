@@ -535,7 +535,7 @@ public class FinancialInsightsService(AppDbContext db) : IFinancialInsightsServi
         var insights = new List<FinancialInsightDto>();
 
         // תובנה עליונה קריטית: היתכנות חיסכון החודש והסכום המדויק
-        if (actualIncome == 0 && actualExpenses == 0)
+        if (actualIncome == 0 && actualExpenses == 0 && capitalTransfers == 0)
         {
             insights.Add(new FinancialInsightDto(
                 "monthly-saving-feasibility",
@@ -611,7 +611,7 @@ public class FinancialInsightsService(AppDbContext db) : IFinancialInsightsServi
                     "SavingsRate",
                     "Success",
                     $"🎯 שיעור חיסכון בפועל: {savingsRate:F1}%!",
-                    $"מתוך הכנסה של ₪{actualIncome:N0} נותרו ₪{netCashFlow:N0}. הנכם עומדים מעל יעד ה-20% המומלץ למשק בית לביסוס איתנות ועצמאות כלכלית.",
+                    $"מתוך הכנסה של ₪{actualIncome:N0}, העודף התפעולי הוא ₪{operatingSurplus:N0} ({savingsRate:F1}%). הנכם עומדים מעל יעד ה-20% המומלץ למשק בית לביסוס איתנות ועצמאות כלכלית.",
                     savingsRate,
                     "report",
                     false
@@ -624,7 +624,7 @@ public class FinancialInsightsService(AppDbContext db) : IFinancialInsightsServi
                     "SavingsRate",
                     "Warning",
                     $"⚡ שיעור חיסכון מתון: {savingsRate:F1}%",
-                    $"נותרו ₪{netCashFlow:N0} מתוך ₪{actualIncome:N0}. מומלץ למפות הוצאות גמישות כדי להגיע ליעד החיסכון המומלץ של 20% לחודש.",
+                    $"מתוך הכנסה של ₪{actualIncome:N0}, העודף התפעולי הוא ₪{operatingSurplus:N0} ({savingsRate:F1}%). מומלץ למפות הוצאות גמישות כדי להגיע ליעד החיסכון המומלץ של 20% לחודש.",
                     savingsRate,
                     "report",
                     false
