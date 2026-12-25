@@ -26,10 +26,20 @@ public class CycleMidnightRolloverHostedService(
             logger.LogError(ex, "Error occurred during initial cycle rollover check on boot.");
         }
 
-        // בדיקה מחזורית כל 15 דקות לזיהוי מדויק של מעבר חצות
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(15));
-        while (!stoppingToken.IsCancellationRequested && await timer.WaitForNextTickAsync(stoppingToken))
+        // חישוב דיליי יומי פעם אחת ביום לשעה 00:05 שעון ישראל כדי לא להעיר את מסד הנתונים (Neon Scale-to-Zero) כל 15 דקות
+        while (!stoppingToken.IsCancellationRequested)
         {
+            var delay = GetDelayUntilNextIsraelMidnightRun();
+            logger.LogInformation("Next midnight cycle rollover check scheduled in {Hours:F1} hours.", delay.TotalHours);
+            try
+            {
+                await Task.Delay(delay, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+
             try
             {
                 await CheckAndRolloverAllProjectsAsync(stoppingToken);
@@ -41,13 +51,33 @@ public class CycleMidnightRolloverHostedService(
         }
     }
 
+    private static TimeZoneInfo GetIsraelTimeZone()
+    {
+        try { return TimeZoneInfo.FindSystemTimeZoneById("Asia/Jerusalem"); }
+        catch
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById("Israel Standard Time"); }
+            catch { return TimeZoneInfo.CreateCustomTimeZone("Israel", TimeSpan.FromHours(2), "Israel", "Israel"); }
+        }
+    }
+
+    private static TimeSpan GetDelayUntilNextIsraelMidnightRun()
+    {
+        var tz = GetIsraelTimeZone();
+        var nowLocal = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz);
+        var nextRunLocal = nowLocal.Date.AddDays(1).AddMinutes(5); // 00:05
+        var nextRunUtc = TimeZoneInfo.ConvertTimeToUtc(nextRunLocal, tz);
+        var delay = nextRunUtc - DateTime.UtcNow;
+        return delay > TimeSpan.FromMinutes(1) ? delay : TimeSpan.FromMinutes(5);
+    }
+
     public async Task CheckAndRolloverAllProjectsAsync(CancellationToken ct)
     {
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-        var projects = await db.Projects.ToListAsync(ct);
-        var today = DateTime.Today;
+        var projects = await db.Projects.AsNoTracking().Where(p => p.IsActive).ToListAsync(ct);
+        var today = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, GetIsraelTimeZone());
 
         foreach (var p in projects)
         {
